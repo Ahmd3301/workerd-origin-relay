@@ -27,19 +27,19 @@ The Action does not receive a stream URL or Origin at startup. It accepts those 
 
 ## Start and stop
 
-The bot starts the workflow through GitHub's `workflow_dispatch` API with no inputs. When `workerd` and `cloudflared` are ready, the Action calls the bot callback with the temporary tunnel URL. The bot stores that URL, notifies the administrator through Telegram, and makes GitHub available in the relay menu for broadcasts that have an Origin. When the Action stops, its callback clears the active URL.
+In the bot, open **Settings → GitHub → Create Action**. The bot dispatches the workflow through GitHub's `workflow_dispatch` API with no inputs. When `workerd` and `cloudflared` are ready, the Action calls the authenticated bot callback with the temporary tunnel URL. The bot stores that URL, notifies the administrator through Telegram, and makes GitHub available in the relay menu for broadcasts that have an Origin. When the Action stops, its callback clears the active URL.
 
 The workflow also writes the current tunnel URL to `current-url.txt` with a `[skip ci]` commit. `workerd` listens only on `127.0.0.1:8080`; `cloudflared` is the only public route. The job stops both processes after about five hours or when cancelled. The workflow caches the npm dependency and the versioned `cloudflared` binary.
 
 ## Bot Worker requirements
 
-The deployed bot Worker needs:
+The deployed `stream` bot Worker has the GitHub menu, workflow dispatch, authenticated callback, and relay selection integration. It needs these secrets:
 
 - `GITHUB_PAT`: fine-grained GitHub token limited to this repository with Actions read/write permission, used only to dispatch the workflow.
 - `GITHUB_RELAY_KEY`: same value as `RELAY_SHARED_KEY` above.
 - `GITHUB_RELAY_CALLBACK_SECRET`: same value as the Action secret above.
 
-The bot callback URL should use `/internal/github-relay`. The bot integration must accept authenticated `POST` requests with `{ status, url, run_id }`, store/remove the relay URL in `STREAMS_KV`, dispatch this workflow from Settings, and notify the administrator via the bot's existing Telegram binding. That integration belongs in the deployed bot Worker; it is separate from this relay repository.
+The bot callback URL is `https://stream.vplyr.workers.dev/internal/github-relay`. The integration is deployed in the bot Worker; this repository contains only the `workerd` relay and its GitHub Actions workflow, not the bot's full source.
 
 ## Cost and availability
 
