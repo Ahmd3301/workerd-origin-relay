@@ -15,7 +15,7 @@ The relay attaches `Origin` and `Referer` upstream, forwards range requests, and
 Keep this repository private. In **Settings → Secrets and variables → Actions**, set these repository secrets:
 
 - `RELAY_SHARED_KEY`: random value of at least 32 characters. This must match the `GITHUB_RELAY_KEY` secret on the bot Worker.
-- `BOT_CALLBACK_SECRET`: random value used to authenticate the Action's ready/stopped callback. This must match the bot Worker secret with the same name.
+- `BOT_CALLBACK_SECRET`: random value used to authenticate the Action's ready/stopped callback. This must match the `GITHUB_RELAY_CALLBACK_SECRET` secret on the bot Worker.
 
 Add these repository variables:
 
@@ -37,9 +37,9 @@ The deployed bot Worker needs:
 
 - `GITHUB_PAT`: fine-grained GitHub token limited to this repository with Actions read/write permission, used only to dispatch the workflow.
 - `GITHUB_RELAY_KEY`: same value as `RELAY_SHARED_KEY` above.
-- `BOT_CALLBACK_SECRET`: same value as the Action secret above.
+- `GITHUB_RELAY_CALLBACK_SECRET`: same value as the Action secret above.
 
-The bot callback URL should use `/internal/github-relay`. It must accept authenticated `POST` requests with `{ status, url, run_id }`, store/remove the relay URL in `STREAMS_KV`, and notify the administrator via the bot's existing Telegram binding. The bot Worker source is not copied into this repository; its integration is a separate change to the deployed bot.
+The bot callback URL should use `/internal/github-relay`. The bot integration must accept authenticated `POST` requests with `{ status, url, run_id }`, store/remove the relay URL in `STREAMS_KV`, dispatch this workflow from Settings, and notify the administrator via the bot's existing Telegram binding. That integration belongs in the deployed bot Worker; it is separate from this relay repository.
 
 ## Cost and availability
 
