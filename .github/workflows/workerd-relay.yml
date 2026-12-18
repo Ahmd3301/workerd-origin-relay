@@ -16,6 +16,8 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -61,15 +63,25 @@ jobs:
           ALLOWED_ORIGIN_HOSTS: ${{ vars.ALLOWED_ORIGIN_HOSTS }}
           BOT_CALLBACK_URL: ${{ vars.BOT_CALLBACK_URL }}
           BOT_CALLBACK_SECRET: ${{ secrets.BOT_CALLBACK_SECRET }}
+          ACTIONS_PUSH_TOKEN: ${{ github.token }}
           RUNTIME_SECONDS: '17820'
         run: |
           set -euo pipefail
+          PUSH_TOKEN="$ACTIONS_PUSH_TOKEN"
+          unset ACTIONS_PUSH_TOKEN
           test -n "$RELAY_SHARED_KEY" || { echo "Missing RELAY_SHARED_KEY secret"; exit 1; }
           test -n "$BOT_CALLBACK_URL" || { echo "Missing BOT_CALLBACK_URL variable"; exit 1; }
           test -n "$BOT_CALLBACK_SECRET" || { echo "Missing BOT_CALLBACK_SECRET secret"; exit 1; }
           echo "::add-mask::$RELAY_SHARED_KEY"
           echo "::add-mask::$BOT_CALLBACK_SECRET"
+          echo "::add-mask::$PUSH_TOKEN"
           node scripts/render-config.mjs
+
+          push_current_branch() {
+            local auth
+            auth="$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 -w0)"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:${GITHUB_REF_NAME}"
+          }
 
           WORKER_PID=""
           TUNNEL_PID=""
@@ -88,7 +100,7 @@ jobs:
             git add current-url.txt
             if ! git diff --cached --quiet; then
               git commit -m "Clear temporary workerd relay URL [skip ci]" || true
-              git push origin "HEAD:${GITHUB_REF_NAME}" || true
+              push_current_branch || true
             fi
           }
           trap cleanup EXIT
@@ -121,7 +133,7 @@ jobs:
           git add current-url.txt
           if ! git diff --cached --quiet; then
             git commit -m "Update temporary workerd relay URL [skip ci]"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
+            push_current_branch
           fi
 
           CALLBACK_READY="true"
