@@ -1,45 +1,46 @@
-# Workerd origin relay
+# Workerd relay for the Flash bot
 
-This repository runs a small Cloudflare `workerd` relay on a GitHub Actions runner and exposes it through a temporary Cloudflare Quick Tunnel. The relay forwards the configured stream request and the supplied `Origin` header. It is a standalone relay implementation; it does not copy the Vplyr Worker or bot code.
+This repository contains only a small relay Worker. It does not copy the Vplyr Worker or bot logic. GitHub Actions starts one `workerd` process and a Cloudflare Quick Tunnel; the bot sends each stream URL and its Origin to that running relay using the same request shape as the existing Vercel/Lambda relays:
 
-## Configure the private repository
-
-Keep this repository private. In **Settings → Secrets and variables → Actions**, add these repository secrets:
-
-- `TELEGRAM_BOT_TOKEN`: token for the bot that should send the notification.
-- `TELEGRAM_CHAT_ID`: destination chat ID.
-
-Add these repository variables with comma-separated hostnames you are authorized to relay:
-
-- `ALLOWED_UPSTREAM_HOSTS`: permitted stream and segment hostnames.
-- `ALLOWED_ORIGIN_HOSTS`: permitted hostnames for the Origin header.
-
-The workflow validates HTTPS URLs against these exact host allowlists. It creates a one-run random access key, keeps the rendered `config.runtime.capnp` on the ephemeral runner, and deletes it during cleanup. The target URL and Origin are never printed by the workflow. Workflow dispatch inputs remain visible to repository collaborators, so grant repository access only to trusted people.
-
-## Run it
-
-Use **Actions → Workerd origin relay → Run workflow**. Supply `stream_url` and `origin`. The job starts `workerd` on localhost port `8080`, starts `cloudflared`, writes the temporary relay URL to `current-url.txt`, pushes it with `[skip ci]`, and sends the usable link to the configured Telegram chat. The job ends after about five hours or when cancelled. The shell cleanup stops both processes and removes the generated runtime configuration.
-
-The public relay accepts only the URL configured for that run (plus playlist segments on hosts in `ALLOWED_UPSTREAM_HOSTS`) and requires the random `key` included in the Telegram link. It forwards `Range` and `If-Range` requests and rewrites HLS playlist references through the same authenticated relay. `current-url.txt` records the tunnel base only; the one-run key is sent only in the Telegram link.
-
-## Trigger from a bot Worker
-
-The bot can start this workflow with the GitHub Actions `workflow_dispatch` API:
-
-```json
-{
-  "ref": "main",
-  "inputs": {
-    "stream_url": "https://stream.example.invalid/master.m3u8",
-    "origin": "https://player.example.invalid"
-  }
-}
+```text
+GET https://<temporary-tunnel>/?u=<encoded-stream-url>&o=<encoded-origin>
+x-relay-key: <shared secret>
+Range: bytes=...
 ```
 
-The bot's GitHub credential should be a fine-grained token limited to this private repository with **Actions: Read and write**. Store it as a Cloudflare Worker secret; do not place it in this repository or include it in a request body.
+The relay attaches `Origin` and `Referer` upstream, forwards range requests, and returns the upstream status and body. The Cloudflare bot remains responsible for playlist handling and viewer links.
 
-## Runtime notes
+## GitHub Actions settings
 
-- `workerd` and `cloudflared` are cached by dependency lockfile and release version.
-- GitHub-hosted runner availability and free-minute quotas depend on the account plan. A private Actions run is not guaranteed to remain online if the account reaches its usage limit.
-- The Quick Tunnel URL is temporary and stops working when the job ends.
+Keep this repository private. In **Settings → Secrets and variables → Actions**, set these repository secrets:
+
+- `RELAY_SHARED_KEY`: random value of at least 32 characters. This must match the `GITHUB_RELAY_KEY` secret on the bot Worker.
+- `BOT_CALLBACK_SECRET`: random value used to authenticate the Action's ready/stopped callback. This must match the bot Worker secret with the same name.
+
+Add these repository variables:
+
+- `ALLOWED_UPSTREAM_HOSTS`: comma-separated HTTPS hostnames that broadcasts may use.
+- `ALLOWED_ORIGIN_HOSTS`: comma-separated HTTPS hostnames allowed as Origin values.
+- `BOT_CALLBACK_URL`: the bot Worker callback URL.
+
+The Action does not receive a stream URL or Origin at startup. It accepts those per request from the bot and enforces the configured host allowlists. The shared relay key is sent as `x-relay-key` by the bot and never appears in a URL or log.
+
+## Start and stop
+
+The bot starts the workflow through GitHub's `workflow_dispatch` API with no inputs. When `workerd` and `cloudflared` are ready, the Action calls the bot callback with the temporary tunnel URL. The bot stores that URL, notifies the administrator through Telegram, and makes GitHub available in the relay menu for broadcasts that have an Origin. When the Action stops, its callback clears the active URL.
+
+The workflow also writes the current tunnel URL to `current-url.txt` with a `[skip ci]` commit. `workerd` listens only on `127.0.0.1:8080`; `cloudflared` is the only public route. The job stops both processes after about five hours or when cancelled. The workflow caches the npm dependency and the versioned `cloudflared` binary.
+
+## Bot Worker requirements
+
+The deployed bot Worker needs:
+
+- `GITHUB_PAT`: fine-grained GitHub token limited to this repository with Actions read/write permission, used only to dispatch the workflow.
+- `GITHUB_RELAY_KEY`: same value as `RELAY_SHARED_KEY` above.
+- `BOT_CALLBACK_SECRET`: same value as the Action secret above.
+
+The bot callback URL should use `/internal/github-relay`. It must accept authenticated `POST` requests with `{ status, url, run_id }`, store/remove the relay URL in `STREAMS_KV`, and notify the administrator via the bot's existing Telegram binding. The bot Worker source is not copied into this repository; its integration is a separate change to the deployed bot.
+
+## Cost and availability
+
+GitHub-hosted Actions minutes and runner availability depend on the account plan. A five-hour run consumes roughly five hundred Linux minutes and can stop early if the account reaches its quota. The Quick Tunnel hostname changes each run and expires when the job ends.

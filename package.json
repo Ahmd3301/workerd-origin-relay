@@ -3,8 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "serve": "workerd serve config.capnp",
-    "serve:runtime": "workerd serve config.runtime.capnp"
+    "serve": "workerd serve config.runtime.capnp"
   },
   "devDependencies": {
     "workerd": "1.20261216.1"

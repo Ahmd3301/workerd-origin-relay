@@ -1,21 +1,4 @@
-import { randomBytes } from "node:crypto";
 import { chmod, readFile, writeFile } from "node:fs/promises";
-
-function requireHttpsUrl(value, name, originOnly = false) {
-  let url;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new Error(`${name} must be a valid HTTPS URL`);
-  }
-  if (url.protocol !== "https:" || url.username || url.password) {
-    throw new Error(`${name} must use HTTPS and cannot contain credentials`);
-  }
-  if (originOnly && (url.pathname !== "/" || url.search || url.hash)) {
-    throw new Error("ORIGIN must contain only scheme and host");
-  }
-  return url;
-}
 
 function hostList(value, name) {
   const hosts = (value || "")
@@ -28,25 +11,16 @@ function hostList(value, name) {
   return [...new Set(hosts)];
 }
 
-const stream = requireHttpsUrl(process.env.STREAM_URL, "STREAM_URL");
-const origin = requireHttpsUrl(process.env.ORIGIN, "ORIGIN", true);
+const relayKey = process.env.RELAY_SHARED_KEY;
+if (!relayKey || relayKey.length < 32) throw new Error("RELAY_SHARED_KEY must be at least 32 characters");
+
 const upstreamHosts = hostList(process.env.ALLOWED_UPSTREAM_HOSTS, "ALLOWED_UPSTREAM_HOSTS");
 const originHosts = hostList(process.env.ALLOWED_ORIGIN_HOSTS, "ALLOWED_ORIGIN_HOSTS");
-
-if (!upstreamHosts.includes(stream.hostname.toLowerCase())) {
-  throw new Error("STREAM_URL host is not in ALLOWED_UPSTREAM_HOSTS");
-}
-if (!originHosts.includes(origin.hostname.toLowerCase())) {
-  throw new Error("ORIGIN host is not in ALLOWED_ORIGIN_HOSTS");
-}
-
-const accessToken = randomBytes(32).toString("base64url");
 const template = await readFile("config.capnp", "utf8");
 const replacements = new Map([
-  ['"CONFIG_UPSTREAM_URL"', JSON.stringify(stream.href)],
-  ['"CONFIG_ORIGIN"', JSON.stringify(origin.origin)],
-  ['"CONFIG_ACCESS_TOKEN"', JSON.stringify(accessToken)],
+  ['"CONFIG_RELAY_KEY"', JSON.stringify(relayKey)],
   ['"CONFIG_ALLOWED_UPSTREAM_HOSTS"', JSON.stringify(upstreamHosts.join(","))],
+  ['"CONFIG_ALLOWED_ORIGIN_HOSTS"', JSON.stringify(originHosts.join(","))],
 ]);
 
 let config = template;
@@ -56,6 +30,5 @@ for (const [placeholder, value] of replacements) {
 }
 
 await writeFile("config.runtime.capnp", config, { mode: 0o600 });
-await writeFile(".runtime-access-token", accessToken, { mode: 0o600 });
 await chmod("config.runtime.capnp", 0o600);
 console.log("Temporary workerd configuration created");

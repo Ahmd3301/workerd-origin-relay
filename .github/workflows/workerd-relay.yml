@@ -2,21 +2,12 @@ name: Workerd origin relay
 
 on:
   workflow_dispatch:
-    inputs:
-      stream_url:
-        description: HTTPS stream URL to relay
-        required: true
-        type: string
-      origin:
-        description: HTTPS Origin header to send upstream
-        required: true
-        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: workerd-origin-relay
+  group: workerd-origin-relay-singleton
   cancel-in-progress: true
 
 jobs:
@@ -59,36 +50,46 @@ jobs:
           fi
 
       - name: Install workerd
-        run: npm ci --ignore-scripts=false
+        run: npm ci
 
-      - name: Start relay, notify, and stop cleanly
+      - name: Start relay, notify the bot, and stop cleanly
         timeout-minutes: 299
         shell: bash
         env:
-          STREAM_URL: ${{ inputs.stream_url }}
-          ORIGIN: ${{ inputs.origin }}
+          RELAY_SHARED_KEY: ${{ secrets.RELAY_SHARED_KEY }}
           ALLOWED_UPSTREAM_HOSTS: ${{ vars.ALLOWED_UPSTREAM_HOSTS }}
           ALLOWED_ORIGIN_HOSTS: ${{ vars.ALLOWED_ORIGIN_HOSTS }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BOT_CALLBACK_URL: ${{ vars.BOT_CALLBACK_URL }}
+          BOT_CALLBACK_SECRET: ${{ secrets.BOT_CALLBACK_SECRET }}
           RUNTIME_SECONDS: '17820'
         run: |
           set -euo pipefail
-          test -n "$TELEGRAM_BOT_TOKEN" || { echo "Missing TELEGRAM_BOT_TOKEN secret"; exit 1; }
-          test -n "$TELEGRAM_CHAT_ID" || { echo "Missing TELEGRAM_CHAT_ID secret"; exit 1; }
-          echo "::add-mask::$STREAM_URL"
-          echo "::add-mask::$ORIGIN"
+          test -n "$RELAY_SHARED_KEY" || { echo "Missing RELAY_SHARED_KEY secret"; exit 1; }
+          test -n "$BOT_CALLBACK_URL" || { echo "Missing BOT_CALLBACK_URL variable"; exit 1; }
+          test -n "$BOT_CALLBACK_SECRET" || { echo "Missing BOT_CALLBACK_SECRET secret"; exit 1; }
+          echo "::add-mask::$RELAY_SHARED_KEY"
+          echo "::add-mask::$BOT_CALLBACK_SECRET"
           node scripts/render-config.mjs
 
           WORKER_PID=""
           TUNNEL_PID=""
+          CALLBACK_READY="false"
           cleanup() {
             trap - EXIT
+            if [ "$CALLBACK_READY" = "true" ]; then
+              RELAY_STATUS=stopped node scripts/callback.mjs || true
+            fi
             if [ -n "$TUNNEL_PID" ]; then kill -INT "$TUNNEL_PID" 2>/dev/null || true; fi
             if [ -n "$WORKER_PID" ]; then kill -TERM "$WORKER_PID" 2>/dev/null || true; fi
             if [ -n "$TUNNEL_PID" ]; then wait "$TUNNEL_PID" 2>/dev/null || true; fi
             if [ -n "$WORKER_PID" ]; then wait "$WORKER_PID" 2>/dev/null || true; fi
-            rm -f config.runtime.capnp .runtime-access-token
+            rm -f config.runtime.capnp
+            printf 'inactive\n' > current-url.txt
+            git add current-url.txt
+            if ! git diff --cached --quiet; then
+              git commit -m "Clear temporary workerd relay URL [skip ci]" || true
+              git push origin "HEAD:${GITHUB_REF_NAME}" || true
+            fi
           }
           trap cleanup EXIT
           trap 'exit 130' INT TERM
@@ -100,7 +101,7 @@ jobs:
             kill -0 "$WORKER_PID" 2>/dev/null || { echo "workerd stopped during startup"; exit 1; }
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8080/health >/dev/null || { tail -30 workerd.log; exit 1; }
+          curl -fsS http://127.0.0.1:8080/health >/dev/null || { echo "workerd health check failed"; exit 1; }
 
           "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8080 > cloudflared.log 2>&1 &
           TUNNEL_PID=$!
@@ -108,17 +109,13 @@ jobs:
           for _ in $(seq 1 90); do
             TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -1 || true)"
             [ -n "$TUNNEL_URL" ] && break
-            kill -0 "$TUNNEL_PID" 2>/dev/null || { tail -30 cloudflared.log; exit 1; }
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared stopped during startup"; exit 1; }
             sleep 2
           done
-          [ -n "$TUNNEL_URL" ] || { tail -30 cloudflared.log; exit 1; }
-
-          ACCESS_TOKEN="$(cat .runtime-access-token)"
-          RELAY_URL="${TUNNEL_URL}/stream?key=${ACCESS_TOKEN}"
-          echo "::add-mask::$ACCESS_TOKEN"
+          [ -n "$TUNNEL_URL" ] || { echo "Quick Tunnel did not return a URL"; exit 1; }
           echo "::add-mask::$TUNNEL_URL"
-          echo "::add-mask::$RELAY_URL"
-          printf '%s/stream\n' "$TUNNEL_URL" > current-url.txt
+
+          printf '%s\n' "$TUNNEL_URL" > current-url.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add current-url.txt
@@ -127,8 +124,9 @@ jobs:
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
-          RELAY_URL="$RELAY_URL" node scripts/notify-telegram.mjs
-          echo "Workerd relay is running; the link was sent through Telegram."
+          CALLBACK_READY="true"
+          RELAY_URL="$TUNNEL_URL" RELAY_STATUS=ready node scripts/callback.mjs
+          echo "Workerd relay is ready; the bot has been notified."
 
           for _ in $(seq 1 "$RUNTIME_SECONDS"); do
             kill -0 "$WORKER_PID" 2>/dev/null || { echo "workerd exited"; exit 1; }

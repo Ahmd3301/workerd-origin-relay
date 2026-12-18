@@ -11,9 +11,8 @@ const relayWorker :Workerd.Worker = (
   modules = [(name = "worker.js", esModule = embed "worker.js")],
   compatibilityDate = "2026-12-16",
   bindings = [
-    (name = "UPSTREAM_URL", text = "CONFIG_UPSTREAM_URL"),
-    (name = "ORIGIN", text = "CONFIG_ORIGIN"),
-    (name = "ACCESS_TOKEN", text = "CONFIG_ACCESS_TOKEN"),
+    (name = "RELAY_KEY", text = "CONFIG_RELAY_KEY"),
     (name = "ALLOWED_UPSTREAM_HOSTS", text = "CONFIG_ALLOWED_UPSTREAM_HOSTS"),
+    (name = "ALLOWED_ORIGIN_HOSTS", text = "CONFIG_ALLOWED_ORIGIN_HOSTS"),
   ],
 );
