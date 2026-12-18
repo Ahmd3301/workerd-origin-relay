@@ -1,0 +1,137 @@
+name: Workerd origin relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      stream_url:
+        description: HTTPS stream URL to relay
+        required: true
+        type: string
+      origin:
+        description: HTTPS Origin header to send upstream
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: workerd-origin-relay
+  cancel-in-progress: true
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Resolve cloudflared release
+        id: cloudflared-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(curl -fsSL https://api.github.com/repos/cloudflare/cloudflared/releases/latest | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).tag_name))')"
+          test -n "$VERSION"
+          echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cloudflared
+          key: ${{ runner.os }}-cloudflared-${{ steps.cloudflared-version.outputs.tag }}-linux-amd64
+
+      - name: Install cloudflared
+        shell: bash
+        env:
+          CLOUDFLARED_VERSION: ${{ steps.cloudflared-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cloudflared"
+          if [ ! -x "$RUNNER_TEMP/cloudflared/cloudflared" ]; then
+            curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+              -o "$RUNNER_TEMP/cloudflared/cloudflared"
+            chmod 0755 "$RUNNER_TEMP/cloudflared/cloudflared"
+          fi
+
+      - name: Install workerd
+        run: npm ci --ignore-scripts=false
+
+      - name: Start relay, notify, and stop cleanly
+        timeout-minutes: 299
+        shell: bash
+        env:
+          STREAM_URL: ${{ inputs.stream_url }}
+          ORIGIN: ${{ inputs.origin }}
+          ALLOWED_UPSTREAM_HOSTS: ${{ vars.ALLOWED_UPSTREAM_HOSTS }}
+          ALLOWED_ORIGIN_HOSTS: ${{ vars.ALLOWED_ORIGIN_HOSTS }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUNTIME_SECONDS: '17820'
+        run: |
+          set -euo pipefail
+          test -n "$TELEGRAM_BOT_TOKEN" || { echo "Missing TELEGRAM_BOT_TOKEN secret"; exit 1; }
+          test -n "$TELEGRAM_CHAT_ID" || { echo "Missing TELEGRAM_CHAT_ID secret"; exit 1; }
+          echo "::add-mask::$STREAM_URL"
+          echo "::add-mask::$ORIGIN"
+          node scripts/render-config.mjs
+
+          WORKER_PID=""
+          TUNNEL_PID=""
+          cleanup() {
+            trap - EXIT
+            if [ -n "$TUNNEL_PID" ]; then kill -INT "$TUNNEL_PID" 2>/dev/null || true; fi
+            if [ -n "$WORKER_PID" ]; then kill -TERM "$WORKER_PID" 2>/dev/null || true; fi
+            if [ -n "$TUNNEL_PID" ]; then wait "$TUNNEL_PID" 2>/dev/null || true; fi
+            if [ -n "$WORKER_PID" ]; then wait "$WORKER_PID" 2>/dev/null || true; fi
+            rm -f config.runtime.capnp .runtime-access-token
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+
+          ./node_modules/.bin/workerd serve config.runtime.capnp > workerd.log 2>&1 &
+          WORKER_PID=$!
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then break; fi
+            kill -0 "$WORKER_PID" 2>/dev/null || { echo "workerd stopped during startup"; exit 1; }
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null || { tail -30 workerd.log; exit 1; }
+
+          "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8080 > cloudflared.log 2>&1 &
+          TUNNEL_PID=$!
+          TUNNEL_URL=""
+          for _ in $(seq 1 90); do
+            TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -1 || true)"
+            [ -n "$TUNNEL_URL" ] && break
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { tail -30 cloudflared.log; exit 1; }
+            sleep 2
+          done
+          [ -n "$TUNNEL_URL" ] || { tail -30 cloudflared.log; exit 1; }
+
+          ACCESS_TOKEN="$(cat .runtime-access-token)"
+          RELAY_URL="${TUNNEL_URL}/stream?key=${ACCESS_TOKEN}"
+          echo "::add-mask::$ACCESS_TOKEN"
+          echo "::add-mask::$TUNNEL_URL"
+          echo "::add-mask::$RELAY_URL"
+          printf '%s/stream\n' "$TUNNEL_URL" > current-url.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add current-url.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "Update temporary workerd relay URL [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+          RELAY_URL="$RELAY_URL" node scripts/notify-telegram.mjs
+          echo "Workerd relay is running; the link was sent through Telegram."
+
+          for _ in $(seq 1 "$RUNTIME_SECONDS"); do
+            kill -0 "$WORKER_PID" 2>/dev/null || { echo "workerd exited"; exit 1; }
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared exited"; exit 1; }
+            sleep 1
+          done
