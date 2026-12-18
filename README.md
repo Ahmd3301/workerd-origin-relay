@@ -27,7 +27,9 @@ The Action does not receive a stream URL or Origin at startup. It accepts those 
 
 ## Start and stop
 
-In the bot, open **Settings → GitHub → Create Action**. The bot dispatches the workflow through GitHub's `workflow_dispatch` API with no inputs. When `workerd` and `cloudflared` are ready, the Action calls the authenticated bot callback with the temporary tunnel URL. The bot stores that URL, notifies the administrator through Telegram, and makes GitHub available in the relay menu for broadcasts that have an Origin. When the Action stops, its callback clears the active URL.
+In the bot, open **Settings → GitHub → Create Action**. The bot dispatches the workflow through GitHub's `workflow_dispatch` API with no inputs. When `workerd` and `cloudflared` are ready, the Action calls the authenticated bot callback with the temporary tunnel URL. The bot stores that URL, notifies the administrator through Telegram, edits the post `@ManchesterCity_AR/4548`, and makes GitHub available in the relay menu for broadcasts that have an Origin. The bot must have permission to edit channel posts.
+
+While a run is starting or active, the same menu shows **Stop Action**. The bot requests cancellation of the stored GitHub run ID. The workflow handles cancellation through its exit trap: it notifies the bot, stops `cloudflared` and `workerd`, removes the runtime config, and marks `current-url.txt` inactive. The bot clears the active relay URL when the stop callback arrives.
 
 The workflow also writes the current tunnel URL to `current-url.txt` with a `[skip ci]` commit. `workerd` listens only on `127.0.0.1:8080`; `cloudflared` is the only public route. The job stops both processes after about five hours or when cancelled. The workflow caches the npm dependency and the versioned `cloudflared` binary.
 
