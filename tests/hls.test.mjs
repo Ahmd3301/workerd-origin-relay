@@ -252,3 +252,60 @@ test('advancing live source advances MEDIA-SEQUENCE, adds new and evicts old seg
   assert.equal(await track.update(media(105, 5)), false);
   assert.equal(published.length, 6);
 });
+
+test('aligned atomic publishing keeps audio and video windows in sync', async () => {
+  // Simulate the measured origin: no PROGRAM-DATE-TIME, segment names
+  // carry a FILETIME start timestamp (100ns units, +38,400,000 per
+  // 3.84s segment), audio PTS is 28.9222ms after video, and the audio
+  // window starts and ends one whole segment later than the video
+  // window. Independent per-track publishing turned that into a
+  // 3.868922s window offset; aligned publishing must keep the first
+  // published audio and video segments within 50ms of each other.
+  const objects = new Map();
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri) { return uri; },
+    async publish(key, body) { objects.set(key, body); },
+    async remove() {},
+  };
+  const session = new PlaylistSession({ baseKey: 'sync', capacity: 3, storage });
+  const tracks = session.discover(
+    '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="audio.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a"\nvideo.m3u8',
+    'https://example.test/master.m3u8');
+  const base = 133000000000000000n;
+  const segName = (index, offset) => `${base + BigInt(index) * 38400000n + BigInt(offset)}.ts`;
+  const playlist = (firstIndex, offset, sequence) => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
+    '#EXT-X-DISCONTINUITY-SEQUENCE:95028', '#EXT-X-START:TIME-OFFSET=-12,PRECISE=YES',
+    ...Array.from({ length: 5 }, (_, i) => `#EXTINF:3.84,\n${segName(firstIndex + i, offset)}`),
+  ].join('\n');
+  const firstStart = body => {
+    const parsed = parseMedia(body, 'https://cdn.test/');
+    return parsed.segments[0];
+  };
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const video = playlist(cycle, 0, 500 + cycle);
+    const audio = playlist(cycle + 1, 289222, 501 + cycle);
+    const byName = Object.fromEntries(tracks.map(t => [t.split('/').at(-1), t]));
+    await session.updateAll([[byName['video.m3u8'], video], [byName['audio.m3u8'], audio]]);
+    const bodies = [...objects.entries()]
+      .filter(([key]) => key.includes('/track-'))
+      .map(([, body]) => body);
+    assert.equal(bodies.length, 2);
+    const [a, b] = bodies.map(firstStart);
+    const skewMs = Math.abs(a.startTime - b.startTime) * 1000;
+    assert.ok(skewMs < 50, `window skew ${skewMs}ms must stay under 50ms`);
+    // Synchronized segments share one sequence number, and the
+    // generated PROGRAM-DATE-TIME values agree within the same bound.
+    assert.equal(a.sequence, b.sequence);
+    const pdtSkewMs = Math.abs(Date.parse(a.programDateTime) - Date.parse(b.programDateTime));
+    assert.ok(pdtSkewMs < 50, `PDT skew ${pdtSkewMs}ms must stay under 50ms`);
+    for (const body of bodies) {
+      assert.match(body, /#EXT-X-START:TIME-OFFSET=-12,PRECISE=YES/);
+      assert.match(body, /#EXT-X-DISCONTINUITY-SEQUENCE:95028/);
+      assert.equal(parseMedia(body, 'https://cdn.test/').segments.length, 3);
+    }
+  }
+  assert.ok(objects.has('sync/master.m3u8'));
+});
