@@ -3,9 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "serve": "workerd serve config.runtime.capnp"
+    "serve": "workerd serve config.runtime.capnp",
+    "test": "node --test tests/*.test.mjs",
+    "r2:run": "node scripts/run-r2.mjs"
   },
   "devDependencies": {
     "workerd": "1.20261216.1"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1194.0"
   }
 }

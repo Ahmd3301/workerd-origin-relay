@@ -1,0 +1,156 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseAttributes, parseMaster, parseMedia } from '../src/hls/playlist.mjs';
+import { SegmentWindow, renderMedia, renderMaster } from '../src/hls/window.mjs';
+import { TrackPublisher } from '../src/relay/track.mjs';
+import { PlaylistSession } from '../src/relay/session.mjs';
+import { pollSession } from '../src/relay/poll.mjs';
+
+function media(first, count, extra = '') {
+  return parseMedia(['#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${first}`,
+    ...Array.from({ length: count }, (_, i) => `#EXTINF:3.84,\nseg-${first + i}.ts`), extra].join('\n'),
+  'https://example.test/live/index.m3u8');
+}
+
+test('master preserves video and audio attributes and resolves relative URIs', () => {
+  const master = parseMaster('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="ar.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS="avc1.4d,mp4a.40",AUDIO="a"\nv.m3u8',
+    'https://example.test/live/master.m3u8');
+  assert.equal(master.variants[0].attrs.CODECS, 'avc1.4d,mp4a.40');
+  assert.equal(master.renditions[0].uri, 'https://example.test/live/ar.m3u8');
+  const output = renderMaster(master, () => 'https://cdn.test/v', () => 'https://cdn.test/a');
+  assert.match(output, /CODECS="avc1.4d,mp4a.40"/);
+  assert.equal(parseMaster(output, 'https://cdn.test/master').variants.length, 1);
+  assert.deepEqual(parseAttributes('A=1,B="x,y"'), { A: '1', B: 'x,y' });
+});
+
+test('window grows before evicting and preserves discontinuity numbering', () => {
+  const window = new SegmentWindow(2);
+  assert.equal(window.append({ uri: 'a', duration: 4, discontinuity: true }).length, 0);
+  window.append({ uri: 'b', duration: 4 });
+  assert.equal(window.append({ uri: 'c', duration: 4 })[0].uri, 'a');
+  assert.match(renderMedia(window), /#EXT-X-MEDIA-SEQUENCE:1/);
+  assert.match(renderMedia(window), /#EXT-X-DISCONTINUITY-SEQUENCE:1/);
+});
+
+test('publisher starts at latest, fills, publishes before collecting', async () => {
+  const events = [];
+  let clock = 0;
+  const storage = {
+    async copy(uri, key) { events.push(['copy', key]); return 'https://cdn.test/' + key; },
+    async publish(key, body) { events.push(['publish', body]); },
+    async remove(key) { events.push(['remove', key]); },
+  };
+  const track = new TrackPublisher({ capacity: 2, playlistKey: 'video', storage, now: () => clock });
+  await track.update(media(10, 3));
+  assert.equal(track.window.segments.length, 1);
+  assert.equal(track.lastSource.sequence, 12);
+  await track.update(media(11, 3));
+  await track.update(media(12, 3));
+  assert.equal(track.window.segments.length, 2);
+  assert.equal(await track.update(media(12, 3)), false);
+  await track.collect();
+  assert.equal(events.filter(([type]) => type === 'remove').length, 0);
+  clock = 30000;
+  await track.collect();
+  assert.equal(events.filter(([type]) => type === 'remove').length, 1);
+});
+
+test('failed publication leaves the last successful window intact', async () => {
+  let fail = false;
+  const storage = {
+    async copy(uri) { return uri; },
+    async publish() { if (fail) throw new Error('upload failed'); },
+    async remove() {},
+  };
+  const track = new TrackPublisher({ capacity: 2, playlistKey: 'video', storage });
+  await track.update(media(0, 1));
+  fail = true;
+  await assert.rejects(track.update(media(0, 2)), /upload failed/);
+  assert.equal(track.lastSource.sequence, 0);
+  assert.equal(track.window.segments.length, 1);
+  fail = false;
+  await track.update(media(0, 2));
+  assert.equal(track.lastSource.sequence, 1);
+});
+
+test('unsupported playlist features fail explicitly', () => {
+  const base = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n';
+  assert.throws(() => parseMedia(base + '#EXT-X-BYTERANGE:10@0\n', 'https://example.test/'), /unsupported/i);
+  assert.throws(() => parseMedia(base + '#EXT-X-KEY:METHOD=AES-128,URI="key"\n', 'https://example.test/'), /unsupported/i);
+});
+
+test('master is published only when all discovered tracks are ready', async () => {
+  const objects = new Map();
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri, key) { return this.publicUrl(key); },
+    async publish(key, body) { objects.set(key, body); },
+    async remove() {},
+  };
+  const session = new PlaylistSession({ baseKey: 'session', capacity: 8, storage });
+  const tracks = session.discover('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a"\nvideo.m3u8',
+    'https://example.test/master.m3u8');
+  const body = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3.84,\nsegment.ts';
+  await session.updateTrack(tracks[0], body);
+  assert.equal(objects.has('session/master.m3u8'), false);
+  await session.updateTrack(tracks[1], body);
+  assert.match(objects.get('session/master.m3u8'), /https:\/\/cdn.test\/session\/track-1.m3u8/);
+});
+
+test('source gaps mark a discontinuity', async () => {
+  let playlist;
+  const storage = {
+    async copy(uri) { return uri; },
+    async publish(key, body) { playlist = body; },
+    async remove() {},
+  };
+  const track = new TrackPublisher({ capacity: 8, playlistKey: 'video.m3u8', storage });
+  await track.update(media(1, 1));
+  await track.update(media(5, 2));
+  assert.match(playlist, /#EXT-X-DISCONTINUITY\n/);
+  assert.equal(track.lastSource.sequence, 6);
+});
+
+test('seven six-second segments produce a 42-second window', async () => {
+  const storage = {
+    async copy(uri) { return uri; },
+    async publish() {},
+    async remove() {},
+  };
+  const track = new TrackPublisher({ capacity: 7, playlistKey: 'video.m3u8', storage });
+  const source = (first, count) => parseMedia([
+    '#EXTM3U', '#EXT-X-TARGETDURATION:7', '#EXT-X-MEDIA-SEQUENCE:' + first,
+    ...Array.from({ length: count }, (_, i) => '#EXTINF:6,\n' + (first + i) + '.m4s'),
+  ].join('\n'), 'https://example.test/live/');
+  await track.update(source(0, 1));
+  await track.update(source(0, 7));
+  assert.equal(track.window.segments.length, 7);
+  assert.equal(track.window.segments.reduce((sum, s) => sum + s.duration, 0), 42);
+  await track.update(source(1, 7));
+  assert.equal(track.window.segments.length, 7);
+  assert.equal(track.window.segments[0].sequence, 1);
+});
+
+test('four independent sessions can publish and stop', async () => {
+  const objects = new Map();
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri, key) { return this.publicUrl(key); },
+    async publish(key, body) { objects.set(key, body); },
+    async remove() {},
+  };
+  const controller = new AbortController();
+  let cycles = 0;
+  await Promise.all(Array.from({ length: 4 }, (_, i) => pollSession({
+    session: new PlaylistSession({ baseKey: 'session-' + i, storage, capacity: 8 }),
+    source: 'https://example.test/' + i + '/master.m3u8',
+    signal: controller.signal,
+    async readPlaylist(url) {
+      return url.endsWith('master.m3u8')
+        ? '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8'
+        : '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3.84,\nsegment.ts';
+    },
+    onCycle() { if (++cycles === 4) controller.abort(); },
+  })));
+  for (let i = 0; i < 4; i++) assert.ok(objects.has('session-' + i + '/master.m3u8'));
+});

@@ -1,0 +1,62 @@
+import { S3Client } from '@aws-sdk/client-s3';
+import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { R2Storage } from '../storage/r2.mjs';
+import { PlaylistSession } from '../relay/session.mjs';
+import { pollSession } from '../relay/poll.mjs';
+
+async function readResponse(url, signal) {
+  const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) });
+  if (!response.ok) throw new Error(`Source returned HTTP ${response.status}`);
+  return response;
+}
+
+async function readObject(url, signal) {
+  const response = await readResponse(url, signal);
+  const header = response.headers.get('content-length');
+  const length = header === null ? NaN : Number(header);
+  const contentType = response.headers.get('content-type')?.split(';')[0];
+  if (Number.isSafeInteger(length) && length >= 0 && response.body) {
+    return { body: Readable.fromWeb(response.body), length, contentType };
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Source has no body');
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > 32 * 1024 * 1024) {
+      await reader.cancel();
+      throw new Error('Source object exceeds buffer limit');
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return { body: Buffer.concat(chunks), length: size, contentType };
+}
+
+export function createR2Session({ accountId, bucket, publicBase, capacity = 7, signal, client }) {
+  if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
+  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
+  const objectClient = client ?? new S3Client({
+    region: 'auto',
+    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+  });
+  const storage = new R2Storage({ client: objectClient, bucket, publicBase,
+    readSource: url => readObject(url, signal) });
+  const baseKey = `hls-test/${randomUUID()}`;
+  const session = new PlaylistSession({ baseKey, capacity, storage });
+  return {
+    session,
+    masterUrl: storage.publicUrl(`${baseKey}/master.m3u8`),
+    run(source, options = {}) {
+      return pollSession({
+        session, source, signal,
+        readPlaylist: async url => (await readResponse(url, signal)).text(),
+        ...options,
+      });
+    },
+    close() { if (!client) objectClient.destroy(); },
+  };
+}

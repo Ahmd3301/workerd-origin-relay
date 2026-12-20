@@ -1,0 +1,30 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { R2Storage } from '../src/storage/r2.mjs';
+
+test('object storage writes media and playlists with distinct cache metadata', async () => {
+  const calls = [];
+  const client = { async send(command) { calls.push(command); } };
+  const storage = new R2Storage({
+    client, bucket: 'test-bucket', publicBase: 'https://cdn.test',
+    async readSource() { return { body: Buffer.from('abc'), length: 3, contentType: 'video/mp2t' }; },
+  });
+  assert.equal(await storage.copy('https://source.test/a.ts', 'session/a.ts'), 'https://cdn.test/session/a.ts');
+  await storage.publish('session/track.m3u8', '#EXTM3U');
+  await storage.publish('session/master.m3u8', '#EXTM3U');
+  await storage.remove('session/a.ts');
+  assert.equal(calls[0].input.ContentLength, 3);
+  assert.match(calls[1].input.CacheControl, /s-maxage=3/);
+  assert.match(calls[2].input.CacheControl, /10800/);
+  assert.equal(calls[3].input.Key, 'session/a.ts');
+});
+
+test('missing source length prevents an incomplete upload', async () => {
+  let sent = false;
+  const storage = new R2Storage({
+    client: { async send() { sent = true; } }, bucket: 'test', publicBase: 'https://cdn.test',
+    async readSource() { return { body: Buffer.from('abc') }; },
+  });
+  await assert.rejects(storage.copy('https://source.test/a', 'a'), /length/);
+  assert.equal(sent, false);
+});

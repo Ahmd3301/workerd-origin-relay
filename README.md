@@ -1,5 +1,15 @@
 # Workerd relay for the Flash bot
 
+## Experimental HLS processing
+
+The new modules in `src/` provide playlist parsing, sliding windows, session
+coordination, polling and an R2 object-storage adapter. They are development
+components. The existing Workerd workflow remains unchanged.
+
+Run the local tests with `npm ci` followed by `npm test`.
+The **HLS development tests** workflow runs the same tests in GitHub Actions.
+See [the experimental module guide](docs/hls.md) for interfaces and limitations.
+
 This repository contains only a small relay Worker. It does not copy the Vplyr Worker or bot logic. GitHub Actions starts one `workerd` process and a Cloudflare Quick Tunnel; the bot sends each stream URL and its Origin to that running relay using the same request shape as the existing Vercel/Lambda relays:
 
 ```text
