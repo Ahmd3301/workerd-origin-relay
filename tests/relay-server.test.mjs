@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRelayServer } from '../scripts/relay-server.mjs';
+
+const KEY = 'k'.repeat(40);
+
+async function withServer(options, run) {
+  const server = createRelayServer({
+    relayKey: KEY,
+    upstreamHosts: 'cdn.example.test',
+    originHosts: 'player.example.test',
+    ...options,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try { await run(base); } finally { await new Promise((resolve) => server.close(resolve)); }
+}
+
+test('relay contract: health, auth, allowlist and Origin forwarding', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url: String(url), headers: init.headers });
+    return new Response('playlist-body', { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } });
+  };
+  await withServer({ fetchImpl }, async (base) => {
+    assert.equal(await (await fetch(`${base}/health`)).text(), 'ok');
+
+    const target = encodeURIComponent('https://cdn.example.test/live/master.m3u8');
+    const origin = encodeURIComponent('https://player.example.test');
+    assert.equal((await fetch(`${base}/?u=${target}&o=${origin}`)).status, 403);
+
+    const res = await fetch(`${base}/?u=${target}&o=${origin}`, { headers: { 'x-relay-key': KEY, range: 'bytes=0-3' } });
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'playlist-body');
+    assert.equal(seen[0].headers.get('origin'), 'https://player.example.test');
+    assert.equal(seen[0].headers.get('referer'), 'https://player.example.test/');
+    assert.equal(seen[0].headers.get('range'), 'bytes=0-3');
+
+    const evil = encodeURIComponent('https://evil.example.test/x.m3u8');
+    assert.equal((await fetch(`${base}/?u=${evil}&o=${origin}`, { headers: { 'x-relay-key': KEY } })).status, 400);
+  });
+});
+
+test('hls engine: start, status, replace and stop over the relay channel', async () => {
+  const starts = [];
+  const startHls = async ({ source, origin }) => {
+    const session = {
+      masterUrl: `https://cdn.example.test/hls/${starts.length}/master.m3u8`,
+      ready: true,
+      done: new Promise(() => {}),
+      stopped: false,
+      stop() { this.stopped = true; },
+    };
+    starts.push({ source, origin, session });
+    return session;
+  };
+  await withServer({ hlsConfigured: true, startHls }, async (base) => {
+    const headers = { 'x-relay-key': KEY, 'content-type': 'application/json' };
+    const body = JSON.stringify({ u: 'https://cdn.example.test/live/master.m3u8', o: 'https://player.example.test' });
+
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status, 403);
+
+    const started = await fetch(`${base}/hls`, { method: 'POST', headers, body });
+    assert.equal(started.status, 202);
+    assert.match((await started.json()).masterUrl, /master\.m3u8$/);
+    assert.equal(starts[0].origin, 'https://player.example.test');
+
+    const status = await (await fetch(`${base}/hls`, { headers })).json();
+    assert.equal(status.status, 'ready');
+
+    // Same source again: no second session.
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body })).status, 200);
+    assert.equal(starts.length, 1);
+
+    // A different source replaces the session and stops the old one.
+    const other = JSON.stringify({ u: 'https://cdn.example.test/other/master.m3u8', o: 'https://player.example.test' });
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: other })).status, 202);
+    assert.equal(starts.length, 2);
+    assert.equal(starts[0].session.stopped, true);
+
+    assert.equal((await (await fetch(`${base}/hls`, { method: 'DELETE', headers })).json()).status, 'stopped');
+    assert.equal(starts[1].session.stopped, true);
+  });
+});
+
+test('hls engine disabled without R2 settings, relay unaffected', async () => {
+  await withServer({ hlsConfigured: false, fetchImpl: async () => new Response('ok') }, async (base) => {
+    const headers = { 'x-relay-key': KEY, 'content-type': 'application/json' };
+    const body = JSON.stringify({ u: 'https://cdn.example.test/live/master.m3u8', o: 'https://player.example.test' });
+    const res = await fetch(`${base}/hls`, { method: 'POST', headers, body });
+    assert.equal(res.status, 503);
+    assert.equal((await res.json()).error, 'hls_not_configured');
+    assert.equal((await (await fetch(`${base}/hls`, { headers })).json()).status, 'not_configured');
+    const target = encodeURIComponent('https://cdn.example.test/live/master.m3u8');
+    const origin = encodeURIComponent('https://player.example.test');
+    assert.equal((await fetch(`${base}/?u=${target}&o=${origin}`, { headers })).status, 200);
+  });
+});

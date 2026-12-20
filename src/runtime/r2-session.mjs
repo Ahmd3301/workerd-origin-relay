@@ -5,14 +5,14 @@ import { R2Storage } from '../storage/r2.mjs';
 import { PlaylistSession } from '../relay/session.mjs';
 import { pollSession } from '../relay/poll.mjs';
 
-async function readResponse(url, signal) {
-  const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) });
+async function readResponse(url, signal, headers, fetchImpl = fetch) {
+  const response = await fetchImpl(url, { headers, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) });
   if (!response.ok) throw new Error(`Source returned HTTP ${response.status}`);
   return response;
 }
 
-async function readObject(url, signal) {
-  const response = await readResponse(url, signal);
+async function readObject(url, signal, headers, fetchImpl) {
+  const response = await readResponse(url, signal, headers, fetchImpl);
   const header = response.headers.get('content-length');
   const length = header === null ? NaN : Number(header);
   const contentType = response.headers.get('content-type')?.split(';')[0];
@@ -36,7 +36,7 @@ async function readObject(url, signal) {
   return { body: Buffer.concat(chunks), length: size, contentType };
 }
 
-export function createR2Session({ accountId, bucket, publicBase, capacity = 7, signal, client }) {
+export function createR2Session({ accountId, bucket, publicBase, capacity = 7, signal, client, headers, fetchImpl }) {
   if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
   const objectClient = client ?? new S3Client({
@@ -44,7 +44,7 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, s
     endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
   });
   const storage = new R2Storage({ client: objectClient, bucket, publicBase,
-    readSource: url => readObject(url, signal) });
+    readSource: url => readObject(url, signal, headers, fetchImpl) });
   const baseKey = `hls-test/${randomUUID()}`;
   const session = new PlaylistSession({ baseKey, capacity, storage });
   return {
@@ -53,7 +53,7 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, s
     run(source, options = {}) {
       return pollSession({
         session, source, signal,
-        readPlaylist: async url => (await readResponse(url, signal)).text(),
+        readPlaylist: async url => (await readResponse(url, signal, headers, fetchImpl)).text(),
         ...options,
       });
     },

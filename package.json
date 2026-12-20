@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "serve": "workerd serve config.runtime.capnp",
+    "serve": "node scripts/relay-server.mjs",
     "test": "node --test tests/*.test.mjs",
     "r2:run": "node scripts/run-r2.mjs"
   },
