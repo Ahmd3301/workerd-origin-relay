@@ -37,17 +37,26 @@ errors. The caller owns transport, lifecycle and session concurrency.
 
 ## Behavior and limits
 
-The first update copies only the latest segment. Later updates copy newly
-observed segments, grow the window and defer removal of evicted objects.
-Publication failures leave the last committed window intact. Initialisation
-objects are retained for the session lifetime.
+All renditions are polled in one coordinated cycle, their windows are cut
+to one common time interval, and the playlists are published together, so
+no rendition advances a segment ahead of the others. Segment start times
+come from EXT-X-PROGRAM-DATE-TIME when present, or from a start timestamp
+embedded in the segment name (some origins carry no PDT and synchronize
+purely by PTS inside the segments, with the name timestamp mirroring it);
+without either, origin media sequences are preserved as the shared
+timeline instead of renumbering each track from its own arrival.
+Synchronized segments share one sequence number, EXT-X-START and the
+DISCONTINUITY-SEQUENCE relationship are preserved from the origin, and a
+consistent PROGRAM-DATE-TIME is generated from each segment's true start
+time when the origin provides none. Publication failures leave the last
+committed window intact. Initialisation objects are retained for the
+session lifetime.
 
 This prototype supports ordinary HLS media playlists with complete segments
 and optional initialization maps. Encrypted playlists, byte ranges and
 low-latency parts are rejected. Source gaps are marked with discontinuities.
-Cross-track timing and real-player compatibility require validation against
-the actual source. The initial window length is a heuristic and can be
-overridden.
+Real-player compatibility still requires validation against the actual
+source after a restart. The window length can be overridden.
 
 R2 cache headers are requested by the adapter: segments and the session
 master are cacheable, media playlists are published with
