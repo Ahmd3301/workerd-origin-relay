@@ -397,3 +397,80 @@ test('timed track on an offset timestamp base is re-anchored, not cut', async ()
     assert.equal(parseMedia(body, 'https://cdn.test/').segments.length, 7);
   }
 });
+
+test('live origin 10ns name timestamps keep full window and real-time PDT', async () => {
+  // The live origin's segment names carry 18 digits like a FILETIME
+  // but increase by 384,000,000 per 3.84s segment (10ns units), with
+  // audio offset by 2,892,222 units (28.9222ms). Scaling by digit
+  // count alone read spacing as 38.4s: one segment per window,
+  // sequence jumps of 10, and PROGRAM-DATE-TIME advancing 10x faster
+  // than real time. Calibration must restore 7 segments per track,
+  // sequence +1 per segment, PDT walking with the wall clock, and
+  // audio/video sync under 50ms across cycles.
+  const objects = new Map();
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri) { return uri; },
+    async publish(key, body) { objects.set(key, body); },
+    async remove() {},
+  };
+  let clock = Date.parse('2026-12-20T17:28:38.000Z');
+  const session = new PlaylistSession({
+    baseKey: 'live10ns', capacity: 7, storage, now: () => clock,
+  });
+  const tracks = session.discover(
+    '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="audio.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Arabic",URI="subs.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a",SUBTITLES="s"\nvideo.m3u8',
+    'https://example.test/master.m3u8');
+  const base = 133000000000000000n;
+  const segName = (index, offset) =>
+    `${base + BigInt(index) * 384000000n + BigInt(offset)}.ts`;
+  const timed = (firstIndex, offset, sequence) => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
+    '#EXT-X-DISCONTINUITY-SEQUENCE:782241', '#EXT-X-START:TIME-OFFSET=-25,PRECISE=YES',
+    ...Array.from({ length: 15 }, (_, i) =>
+      `#EXTINF:3.84,\n${segName(firstIndex + i, offset)}`),
+  ].join('\n');
+  const subs = cycle => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${9000 + cycle}`,
+    '#EXT-X-START:TIME-OFFSET=-25,PRECISE=YES',
+    ...Array.from({ length: 15 }, (_, i) =>
+      `#EXTINF:3.84,\nsub-${9000 + cycle + i}.vtt`),
+  ].join('\n');
+  const byName = Object.fromEntries(tracks.map(t => [t.split('/').at(-1), t]));
+  let previousFirstSequence = null;
+  let previousFirstPdt = null;
+  for (let cycle = 0; cycle < 5; cycle++) {
+    await session.updateAll([
+      [byName['video.m3u8'], timed(cycle, 0, 700 + cycle)],
+      [byName['audio.m3u8'], timed(cycle + 1, 2892222, 712 + cycle)],
+      [byName['subs.m3u8'], subs(cycle)],
+    ]);
+    const bodies = [...objects.entries()]
+      .filter(([key]) => key.includes('/track-')).map(([, body]) => body);
+    assert.equal(bodies.length, 3);
+    const parsedBodies = bodies.map(body => parseMedia(body, 'https://cdn.test/'));
+    for (const parsed of parsedBodies) {
+      assert.equal(parsed.segments.length, 7);
+      parsed.segments.forEach((segment, i) => {
+        if (i > 0) assert.equal(segment.sequence, parsed.segments[i - 1].sequence + 1);
+      });
+    }
+    const firsts = parsedBodies.map(parsed => parsed.segments[0]);
+    assert.equal(new Set(firsts.map(segment => segment.sequence)).size, 1);
+    const pdt = firsts.map(segment => Date.parse(segment.programDateTime));
+    assert.ok(Math.max(...pdt) - Math.min(...pdt) < 50,
+      `first PDT spread ${Math.max(...pdt) - Math.min(...pdt)}ms`);
+    if (previousFirstSequence !== null) {
+      assert.equal(firsts[0].sequence, previousFirstSequence + 1);
+      assert.equal(pdt[0] - previousFirstPdt, 3840);
+    }
+    // Published PDT stays near the wall clock, never minutes ahead.
+    assert.ok(Math.abs(pdt[0] - (clock - 7 * 3840)) < 5000,
+      `PDT ${new Date(pdt[0]).toISOString()} vs clock ${new Date(clock).toISOString()}`);
+    previousFirstSequence = firsts[0].sequence;
+    previousFirstPdt = pdt[0];
+    clock += 3840;
+  }
+});

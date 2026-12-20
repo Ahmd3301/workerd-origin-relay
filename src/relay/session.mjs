@@ -17,6 +17,38 @@ function clampStart(start, capacity, refDuration) {
   return start.replace(/TIME-OFFSET=-?[0-9.]+/, `TIME-OFFSET=${limit.toFixed(3)}`);
 }
 
+// Segment-name timestamps cannot be scaled by digit count alone: this
+// origin's names carry 18 digits like a FILETIME, but consecutive names
+// increase by 384,000,000 per 3.84s segment (10ns units), not the
+// 38,400,000 a 100ns FILETIME would. Trusting the digit-count scale
+// made parsed segment spacing 10x the segment duration, so the common
+// time window held a single segment, sequence numbers jumped by 10,
+// and generated PROGRAM-DATE-TIME advanced 10x faster than real time.
+// Calibrate each track against itself: the median spacing between
+// consecutive segment start times must equal the median segment
+// duration; if it is off by a power of ten, rescale the whole track
+// (dividing preserves the sub-segment audio/video phase).
+function calibrateTimes(media, times) {
+  if (!times) return times;
+  const spacings = [];
+  const durations = [];
+  for (let i = 1; i < media.segments.length; i++) {
+    const a = media.segments[i - 1];
+    const b = media.segments[i];
+    if (times[i - 1] === null || times[i] === null) continue;
+    if (b.sequence !== a.sequence + 1 || b.discontinuity) continue;
+    const spacing = times[i] - times[i - 1];
+    if (spacing > 0) { spacings.push(spacing); durations.push(a.duration); }
+  }
+  if (!spacings.length) return times;
+  const median = values => [...values].sort((x, y) => x - y)[Math.floor(values.length / 2)];
+  const ratio = median(spacings) / median(durations);
+  const exponent = Math.round(Math.log10(ratio));
+  if (exponent === 0 || Math.abs(ratio / 10 ** exponent - 1) > 0.02) return times;
+  const factor = 10 ** exponent;
+  return times.map(time => time === null ? null : time / factor);
+}
+
 // A session operates on playlist text and an injected storage adapter.
 // Network transport and scheduling are deliberately supplied by its caller.
 export class PlaylistSession {
@@ -107,10 +139,13 @@ export class PlaylistSession {
     // start times; untimed tracks are anchored at the common live edge.
     const trackTimes = parsed.map(({ media }) => {
       if (media.segments.every(segment => segment.startTime !== null)) {
-        return media.segments.map(segment => segment.startTime);
+        return calibrateTimes(media, media.segments.map(segment => segment.startTime));
       }
       const known = media.segments.filter(segment => segment.startTime !== null);
       if (!known.length) return null;
+      const calibrated = calibrateTimes(media,
+        media.segments.map(segment => segment.startTime));
+      media.segments.forEach((segment, i) => { segment.startTime = calibrated[i]; });
       const offsets = known.map(segment => segment.startTime - segment.sequence * refDuration)
         .sort((a, b) => a - b);
       const offset = offsets[Math.floor(offsets.length / 2)];
@@ -201,10 +236,50 @@ export class PlaylistSession {
       selections = selections.map(selected =>
         Math.abs(selected[0].duration - refDuration) < refDuration / 2
           ? selected.slice(-commonCount) : selected);
+      // Safety net: a window cut far below capacity while the origin
+      // offers at least capacity segments means the timeline math is
+      // wrong for this origin; publishing it would stall players.
+      // Fall back to the last segments of every rendition anchored at
+      // one common live edge, preserving each track's sub-segment
+      // phase relative to the reference track.
+      const expected = Math.min(capacity,
+        ...parsed.map(({ media }) => media.segments.length));
+      if (commonCount < expected) {
+        const refPhase = ((alignedTimes[referenceIndex].at(-1) % refDuration) +
+          refDuration) % refDuration;
+        selections = parsed.map(({ media }, index) => {
+          const chosen = media.segments.slice(-expected);
+          const times = alignedTimes[index];
+          const phase = times
+            ? (((times.at(-1) % refDuration) + refDuration) % refDuration) - refPhase
+            : 0;
+          const wrappedPhase = phase > refDuration / 2 ? phase - refDuration
+            : phase < -refDuration / 2 ? phase + refDuration : phase;
+          let cursor = commonEnd + wrappedPhase;
+          const starts = new Array(chosen.length);
+          for (let i = chosen.length - 1; i >= 0; i--) {
+            cursor -= chosen[i].duration;
+            starts[i] = cursor;
+          }
+          return chosen.map((segment, i) => ({ ...segment, startTime: starts[i] }));
+        });
+      }
       if (this.timelineOrigin === null) {
         this.timelineOrigin = Math.min(...selections.map(selected => selected[0].startTime));
         this.timelineDuration = refDuration;
         this.timelineAnchorMs = this.now() - (commonEnd - this.timelineOrigin) * 1000;
+        this.timelineLastEnd = commonEnd;
+      } else if (commonEnd > (this.timelineLastEnd ?? -Infinity)) {
+        // The generated PROGRAM-DATE-TIME must walk with the wall
+        // clock. If the origin clock jumps (or a scale error slipped
+        // through), re-anchor instead of publishing PDT minutes away
+        // from real time.
+        const expectedAnchor = this.now() - (commonEnd - this.timelineOrigin) * 1000;
+        if (Math.abs(expectedAnchor - this.timelineAnchorMs) >
+            Math.max(60000, capacity * refDuration * 1000)) {
+          this.timelineAnchorMs = expectedAnchor;
+        }
+        this.timelineLastEnd = commonEnd;
       }
       selections = selections.map(selected => selected.map(segment => ({
         ...segment,
@@ -212,6 +287,18 @@ export class PlaylistSession {
         programDateTime: segment.programDateTime ??
           new Date(this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000).toISOString(),
       })));
+      // Sequence numbers must increase by exactly one per segment and
+      // agree across renditions; anything else breaks players even
+      // when the segments themselves are synchronized.
+      const sequenceBroken = selections.some(selected =>
+        selected.some((segment, i) => i > 0 &&
+          segment.sequence !== selected[i - 1].sequence + 1));
+      if (sequenceBroken) {
+        const base = selections[referenceIndex][0].sequence;
+        selections = selections.map(selected => selected.map((segment, i) => ({
+          ...segment, sequence: base + i,
+        })));
+      }
     }
 
     const prepared = await Promise.all(parsed.map(({ track, media }, index) => {
