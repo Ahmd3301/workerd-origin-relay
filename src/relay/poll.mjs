@@ -31,14 +31,26 @@ import { setTimeout as delay } from 'node:timers/promises';
 // results are accepted in fetch-start order, so a superseded fetch
 // landing late can never overwrite a fresher playlist.
 // Delay from a cycle's start to the next cycle's start.
-export function nextPollDelayMs({ changed, segmentMs, unchangedStreak = 0 }) {
+export function nextPollDelayMs({ changed, segmentMs, unchangedStreak = 0,
+  advanced = null, partial = false }) {
   if (!Number.isFinite(segmentMs) || segmentMs <= 0) return 1000;
+  // A partial advance (some core renditions held) or a body-only
+  // change with no live-edge advance (EXT-X-START decay) must retry
+  // quickly: waiting a full segment period here is what turned a
+  // one-track hiccup into a 7-12s freeze for that rendition, then
+  // a +2/+3 jump, even though its segment copy had long landed.
+  if (partial) return 500;
+  if (changed && advanced === false) return 350;
   if (changed) {
     const lead = Math.min(350, segmentMs * 0.1);
     return Math.max(250, segmentMs - lead);
   }
-  const retry = 350 * 2 ** Math.min(Math.max(unchangedStreak - 1, 0), 2);
-  return Math.min(retry, Math.max(350, segmentMs / 2));
+  // Unchanged: the origin has not listed a new segment yet (its
+  // playlist may be CDN-cached in batches). Retry fast and keep
+  // the cap low so detection lag stays under a second; the old
+  // 1.4-1.9s cap added seconds after a batch finally landed.
+  const retry = 350 * 2 ** Math.min(Math.max(unchangedStreak - 1, 0), 1);
+  return Math.min(retry, 700);
 }
 
 // Failure backoff, capped at one segment period once the session is
@@ -69,7 +81,15 @@ export async function pollSession({
   async function fetchTrack(track) {
     const entry = state.get(track);
     if (!entry.pending ||
-        (entry.last !== null && now() - entry.pendingSince > playlistTimeoutMs)) {
+        (entry.last !== null &&
+         now() - entry.pendingSince > Math.max(playlistTimeoutMs * 2, 1200))) {
+      // Superseding at the 800ms deadline spawned a duplicate
+      // origin fetch every retry cycle while the first was still
+      // running (5s transport timeout): under origin slowness the
+      // duplicates themselves became the load that kept playlists
+      // slow. The deadline race below still returns the last
+      // playlist at 800ms; a fresh fetch starts only once the
+      // pending one is clearly hung.
       const fetchId = ++entry.fetchId;
       entry.pendingSince = now();
       const pending = Promise.resolve()
@@ -134,7 +154,9 @@ export async function pollSession({
       if (!entries.length) throw results[0].reason;
       changed = await session.updateAll(entries);
       failures = 0;
-      unchangedStreak = changed ? 0 : unchangedStreak + 1;
+      const info = session.lastPublishInfo;
+      unchangedStreak = changed && info?.advanced && !info?.partial
+        ? 0 : unchangedStreak + 1;
       onCycle({ changed, tracks: entries.map(([track]) => track) });
     } catch (error) {
       if (signal?.aborted) break;
@@ -142,8 +164,11 @@ export async function pollSession({
       onError({ error, failures });
     }
     const segmentMs = session.refDuration ? session.refDuration * 1000 : null;
+    const info = session.lastPublishInfo;
     const period = periodMs ?? nextPollDelayMs(
-      { changed, segmentMs, unchangedStreak });
+      { changed, segmentMs, unchangedStreak,
+        advanced: info ? info.advanced : null,
+        partial: Boolean(info?.partial) });
     // Failure backoff is capped at one segment period once the
     // session is publishing: the old 1/2/4/8/16/30s ladder turned a
     // single transient copy failure into a 7-13s publish freeze.
