@@ -144,12 +144,13 @@ export function createRelayServer({
   upstreamHosts,
   originHosts,
   hlsConfigured = false,
+  maxHlsSessions = 6,
   startHls = startR2HlsSession,
   fetchImpl = fetch,
 } = {}) {
   const upHosts = upstreamHosts instanceof Set ? upstreamHosts : hostList(upstreamHosts);
   const orgHosts = originHosts instanceof Set ? originHosts : hostList(originHosts);
-  let hls = null; // { source, session, state, error }
+  const hlsSessions = new Map(); // id -> { source, session, state, error }
 
   async function handleRelay(req, res, url) {
     const target = allowedHttpsUrl(url.searchParams.get('u'), upHosts);
@@ -178,10 +179,22 @@ export function createRelayServer({
     }
   }
 
+  function hlsStatus(entry) {
+    return entry.state === 'starting' && entry.session.ready ? 'ready' : entry.state;
+  }
+
+  function hlsView(id, entry) {
+    return { id, status: hlsStatus(entry), masterUrl: entry.session.masterUrl, ...(entry.error ? { error: entry.error } : {}) };
+  }
+
   async function handleHlsStart(req, res) {
     if (!hlsConfigured) return sendJson(res, 503, { error: 'hls_not_configured' });
     let body;
     try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'invalid_json' }); }
+    const id = body.id === undefined ? 'default' : body.id;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      return sendJson(res, 400, { error: 'invalid_hls_id' });
+    }
     const target = allowedHttpsUrl(body.u, upHosts);
     const origin = allowedOrigin(body.o, orgHosts);
     if (!target || !origin) return sendJson(res, 400, { error: 'invalid_hls_target' });
@@ -189,26 +202,32 @@ export function createRelayServer({
     if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 60)) {
       return sendJson(res, 400, { error: 'invalid_capacity' });
     }
-    if (hls && hls.source === target.href && hls.state !== 'error') {
-      return sendJson(res, 200, { status: hls.session.ready ? 'ready' : 'starting', masterUrl: hls.session.masterUrl });
+    const existing = hlsSessions.get(id);
+    if (existing && existing.source === target.href && existing.state !== 'error') {
+      return sendJson(res, 200, hlsView(id, existing));
     }
-    hls?.session.stop();
+    if (!existing && hlsSessions.size >= maxHlsSessions) {
+      return sendJson(res, 429, { error: 'hls_session_limit', limit: maxHlsSessions });
+    }
+    existing?.session.stop();
+    hlsSessions.delete(id);
     try {
       const session = await startHls({
+        id,
         source: target.href,
         origin,
         userAgent: cleanHeaderValue(body.ua),
         referer: cleanHeaderValue(body.rf),
         capacity,
       });
-      hls = { source: target.href, session, state: 'starting', error: null };
+      const entry = { source: target.href, session, state: 'starting', error: null };
+      hlsSessions.set(id, entry);
       session.done.then(
-        () => { if (hls?.session === session && hls.state === 'starting') hls.state = 'stopped'; },
-        (error) => { if (hls?.session === session) { hls.state = 'error'; hls.error = error.message; } },
+        () => { if (hlsSessions.get(id) === entry && entry.state === 'starting') entry.state = 'stopped'; },
+        (error) => { if (hlsSessions.get(id) === entry) { entry.state = 'error'; entry.error = error.message; } },
       );
-      return sendJson(res, 202, { status: 'starting', masterUrl: session.masterUrl });
+      return sendJson(res, 202, hlsView(id, entry));
     } catch (error) {
-      hls = null;
       return sendJson(res, 502, { error: 'hls_start_failed', detail: error.message });
     }
   }
@@ -227,13 +246,28 @@ export function createRelayServer({
         if (!authed) return sendJson(res, 403, { error: 'forbidden' });
         if (req.method === 'POST') return await handleHlsStart(req, res);
         if (req.method === 'GET') {
-          if (!hls) return sendJson(res, 200, { status: hlsConfigured ? 'idle' : 'not_configured' });
-          const status = hls.state === 'starting' && hls.session.ready ? 'ready' : hls.state;
-          return sendJson(res, 200, { status, masterUrl: hls.session.masterUrl, ...(hls.error ? { error: hls.error } : {}) });
+          const id = url.searchParams.get('id');
+          if (id) {
+            const entry = hlsSessions.get(id);
+            if (!entry) return sendJson(res, 200, { id, status: hlsConfigured ? 'idle' : 'not_configured' });
+            return sendJson(res, 200, hlsView(id, entry));
+          }
+          const sessions = [...hlsSessions.entries()].map(([sid, entry]) => hlsView(sid, entry));
+          return sendJson(res, 200, {
+            status: hlsConfigured ? (sessions.length ? 'ready' : 'idle') : 'not_configured',
+            sessions,
+            limit: maxHlsSessions,
+          });
         }
         if (req.method === 'DELETE') {
-          hls?.session.stop();
-          hls = null;
+          const id = url.searchParams.get('id');
+          if (id) {
+            hlsSessions.get(id)?.session.stop();
+            hlsSessions.delete(id);
+            return sendJson(res, 200, { id, status: 'stopped' });
+          }
+          for (const entry of hlsSessions.values()) entry.session.stop();
+          hlsSessions.clear();
           return sendJson(res, 200, { status: 'stopped' });
         }
       }
@@ -244,7 +278,7 @@ export function createRelayServer({
     }
   });
 
-  server.on('close', () => hls?.session.stop());
+  server.on('close', () => { for (const entry of hlsSessions.values()) entry.session.stop(); });
   return server;
 }
 
@@ -260,7 +294,8 @@ async function main() {
   const originHosts = hostList(process.env.ALLOWED_ORIGIN_HOSTS);
   if (!upstreamHosts.size || !originHosts.size) throw new Error('ALLOWED_UPSTREAM_HOSTS and ALLOWED_ORIGIN_HOSTS are required');
   const hlsConfigured = hlsConfiguredFromEnv();
-  const server = createRelayServer({ relayKey, upstreamHosts, originHosts, hlsConfigured });
+  const maxHlsSessions = Math.min(16, Math.max(1, Number(process.env.HLS_MAX_SESSIONS || 6) || 6));
+  const server = createRelayServer({ relayKey, upstreamHosts, originHosts, hlsConfigured, maxHlsSessions });
   const port = Number(process.env.PORT || 8080);
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   console.log(`Relay listening on 127.0.0.1:${port}; HLS engine ${hlsConfigured ? 'enabled (POST /hls)' : 'disabled (R2 settings missing)'}`);

@@ -41,7 +41,7 @@ test('relay contract: health, auth, allowlist and Origin forwarding', async () =
   });
 });
 
-test('hls engine: start, status, replace and stop over the relay channel', async () => {
+test('hls engine: concurrent sessions by id, status, per-id replace/stop and limit', async () => {
   const starts = [];
   const startHls = async ({ source, origin }) => {
     const session = {
@@ -72,14 +72,30 @@ test('hls engine: start, status, replace and stop over the relay channel', async
     assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body })).status, 200);
     assert.equal(starts.length, 1);
 
-    // A different source replaces the session and stops the old one.
-    const other = JSON.stringify({ u: 'https://cdn.example.test/other/master.m3u8', o: 'https://player.example.test' });
+    // A second channel runs concurrently; the first is not stopped.
+    const other = JSON.stringify({ id: 'bein2', u: 'https://cdn.example.test/other/master.m3u8', o: 'https://player.example.test' });
     assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: other })).status, 202);
     assert.equal(starts.length, 2);
-    assert.equal(starts[0].session.stopped, true);
+    assert.equal(starts[0].session.stopped, false);
+    assert.equal(starts[1].session.stopped, false);
 
-    assert.equal((await (await fetch(`${base}/hls`, { method: 'DELETE', headers })).json()).status, 'stopped');
+    const list = await (await fetch(`${base}/hls`, { headers })).json();
+    assert.equal(list.sessions.length, 2);
+    assert.deepEqual(list.sessions.map((x) => x.id).sort(), ['bein2', 'default']);
+    assert.equal((await (await fetch(`${base}/hls?id=bein2`, { headers })).json()).status, 'ready');
+
+    // Replacing one id stops only that session.
+    const moved = JSON.stringify({ id: 'bein2', u: 'https://cdn.example.test/moved/master.m3u8', o: 'https://player.example.test' });
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: moved })).status, 202);
     assert.equal(starts[1].session.stopped, true);
+    assert.equal(starts[0].session.stopped, false);
+
+    // Stopping one id leaves the other running; bare DELETE stops all.
+    assert.equal((await (await fetch(`${base}/hls?id=bein2`, { method: 'DELETE', headers })).json()).status, 'stopped');
+    assert.equal(starts[2].session.stopped, true);
+    assert.equal(starts[0].session.stopped, false);
+    assert.equal((await (await fetch(`${base}/hls`, { method: 'DELETE', headers })).json()).status, 'stopped');
+    assert.equal(starts[0].session.stopped, true);
   });
 });
 
@@ -94,5 +110,20 @@ test('hls engine disabled without R2 settings, relay unaffected', async () => {
     const target = encodeURIComponent('https://cdn.example.test/live/master.m3u8');
     const origin = encodeURIComponent('https://player.example.test');
     assert.equal((await fetch(`${base}/?u=${target}&o=${origin}`, { headers })).status, 200);
+  });
+});
+
+test('hls engine: session limit and invalid id', async () => {
+  const startHls = async () => ({
+    masterUrl: 'https://cdn.example.test/hls/x/master.m3u8', ready: true,
+    done: new Promise(() => {}), stop() {},
+  });
+  await withServer({ hlsConfigured: true, maxHlsSessions: 2, startHls }, async (base) => {
+    const headers = { 'x-relay-key': KEY, 'content-type': 'application/json' };
+    const mk = (id) => JSON.stringify({ id, u: `https://cdn.example.test/${id}/master.m3u8`, o: 'https://player.example.test' });
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: mk('a') })).status, 202);
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: mk('b') })).status, 202);
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: mk('c') })).status, 429);
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: mk('../evil') })).status, 400);
   });
 });
