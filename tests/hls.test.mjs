@@ -302,10 +302,98 @@ test('aligned atomic publishing keeps audio and video windows in sync', async ()
     const pdtSkewMs = Math.abs(Date.parse(a.programDateTime) - Date.parse(b.programDateTime));
     assert.ok(pdtSkewMs < 50, `PDT skew ${pdtSkewMs}ms must stay under 50ms`);
     for (const body of bodies) {
-      assert.match(body, /#EXT-X-START:TIME-OFFSET=-12,PRECISE=YES/);
+      assert.match(body, /#EXT-X-START:TIME-OFFSET=-7\.680,PRECISE=YES/);
       assert.match(body, /#EXT-X-DISCONTINUITY-SEQUENCE:95028/);
       assert.equal(parseMedia(body, 'https://cdn.test/').segments.length, 3);
     }
   }
   assert.ok(objects.has('sync/master.m3u8'));
+});
+
+test('untimed subtitle track does not cut audio window to sequence overlap', async () => {
+  // Live beIN Sports 02 case: video/audio segment names carry FILETIME
+  // start timestamps, subtitle names carry none, and origin media
+  // sequences are offset between renditions (audio +12, subtitles far
+  // away). Sequence-range alignment published 7 video segments but
+  // only 1-2 audio segments; every rendition must publish the same
+  // count over the same PROGRAM-DATE-TIME period.
+  const objects = new Map();
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri) { return uri; },
+    async publish(key, body) { objects.set(key, body); },
+    async remove() {},
+  };
+  const session = new PlaylistSession({ baseKey: 'live02', capacity: 7, storage });
+  const tracks = session.discover(
+    '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="audio.m3u8"\n' +
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="s",NAME="Arabic",URI="subs.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a",SUBTITLES="s"\nvideo.m3u8',
+    'https://example.test/master.m3u8');
+  const base = 133000000000000000n;
+  const segName = (index, offset) => `${base + BigInt(index) * 38400000n + BigInt(offset)}.ts`;
+  const timed = (firstIndex, offset, sequence) => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
+    '#EXT-X-DISCONTINUITY-SEQUENCE:782241', '#EXT-X-START:TIME-OFFSET=-25,PRECISE=YES',
+    ...Array.from({ length: 15 }, (_, i) => `#EXTINF:3.84,\n${segName(firstIndex + i, offset)}`),
+  ].join('\n');
+  const subs = cycle => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${9000 + cycle}`,
+    '#EXT-X-START:TIME-OFFSET=-25,PRECISE=YES',
+    ...Array.from({ length: 15 }, (_, i) => `#EXTINF:3.84,\nsub-${9000 + cycle + i}.vtt`),
+  ].join('\n');
+  const byName = Object.fromEntries(tracks.map(t => [t.split('/').at(-1), t]));
+  for (let cycle = 0; cycle < 3; cycle++) {
+    await session.updateAll([
+      [byName['video.m3u8'], timed(cycle, 0, 700 + cycle)],
+      [byName['audio.m3u8'], timed(cycle + 1, 289222, 712 + cycle)],
+      [byName['subs.m3u8'], subs(cycle)],
+    ]);
+    const bodies = [...objects.entries()]
+      .filter(([key]) => key.includes('/track-')).map(([, body]) => body);
+    assert.equal(bodies.length, 3);
+    const parsedBodies = bodies.map(body => parseMedia(body, 'https://cdn.test/'));
+    for (const parsed of parsedBodies) assert.equal(parsed.segments.length, 7);
+    const firsts = parsedBodies.map(parsed => parsed.segments[0]);
+    const pdt = firsts.map(segment => Date.parse(segment.programDateTime));
+    assert.ok(Math.max(...pdt) - Math.min(...pdt) < 50,
+      `first PDT spread ${Math.max(...pdt) - Math.min(...pdt)}ms`);
+    assert.equal(new Set(firsts.map(segment => segment.sequence)).size, 1);
+    for (const body of bodies) {
+      assert.match(body, /#EXT-X-START:TIME-OFFSET=-23\.040,PRECISE=YES/);
+    }
+  }
+});
+
+test('timed track on an offset timestamp base is re-anchored, not cut', async () => {
+  const objects = new Map();
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri) { return uri; },
+    async publish(key, body) { objects.set(key, body); },
+    async remove() {},
+  };
+  const session = new PlaylistSession({ baseKey: 'offset-base', capacity: 7, storage });
+  const tracks = session.discover(
+    '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="audio.m3u8"\n' +
+    '#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a"\nvideo.m3u8',
+    'https://example.test/master.m3u8');
+  const base = 133000000000000000n;
+  const segName = (index, offset) => `${base + BigInt(index) * 38400000n + BigInt(offset)}.ts`;
+  // Audio names run 12 segments (46.08s) ahead on their own clock.
+  const playlist = (firstIndex, offset, sequence) => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
+    ...Array.from({ length: 15 }, (_, i) => `#EXTINF:3.84,\n${segName(firstIndex + i, offset)}`),
+  ].join('\n');
+  const byName = Object.fromEntries(tracks.map(t => [t.split('/').at(-1), t]));
+  await session.updateAll([
+    [byName['video.m3u8'], playlist(0, 0, 700)],
+    [byName['audio.m3u8'], playlist(12, 289222, 712)],
+  ]);
+  const bodies = [...objects.entries()]
+    .filter(([key]) => key.includes('/track-')).map(([, body]) => body);
+  assert.equal(bodies.length, 2);
+  for (const body of bodies) {
+    assert.equal(parseMedia(body, 'https://cdn.test/').segments.length, 7);
+  }
 });
