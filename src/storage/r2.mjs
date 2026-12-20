@@ -48,9 +48,10 @@ export class R2Storage {
       // The master is no longer immutable: subtitle renditions are
       // added/withheld as their validity is proven and BANDWIDTH is
       // corrected from measurements, so a 3-hour TTL would keep
-      // serving the first (possibly subtitle-poisoned) copy. 30s
-      // still absorbs viewer-start bursts.
-      CacheControl: master ? 'public, max-age=30' : 'no-store',
+      // serving the first (possibly subtitle-poisoned) copy. 10s
+      // still absorbs viewer-start bursts while letting a corrected
+      // BANDWIDTH reach new joiners quickly.
+      CacheControl: master ? 'public, max-age=10' : 'no-store',
     }));
   }
 

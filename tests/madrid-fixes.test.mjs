@@ -20,9 +20,9 @@ const range = (from, count) => Array.from({ length: count }, (_, k) => from + k)
 
 // Madrid measured peak samples (Mbps) and announced BANDWIDTH.
 const MADRID = [
-  { name: 'v360', res: '640x360', declared: 1_690_000, peak: 779_000, floor: 1_100_000 },
-  { name: 'v720', res: '1280x720', declared: 5_970_000, peak: 2_832_000, floor: 3_500_000 },
-  { name: 'v1080', res: '1920x1080', declared: 7_940_000, peak: 3_650_000, floor: 4_500_000 },
+  { name: 'v360', res: '640x360', declared: 1_690_000, peak: 779_000, floor: 900_000 },
+  { name: 'v720', res: '1280x720', declared: 5_970_000, peak: 2_832_000, floor: 2_800_000 },
+  { name: 'v1080', res: '1920x1080', declared: 7_940_000, peak: 3_650_000, floor: 4_200_000 },
 ];
 const AUDIO_PEAK = 140_000; // assumed audio-group peak, as previously measured
 
@@ -91,24 +91,25 @@ test('Madrid BANDWIDTH: declared floor no longer sticks, measured peak + audio +
     baseKey: 'hls-test/madrid', storage, capacity: 7, now: () => clock });
   session.discover(MASTER, BASE);
 
-  // First cycle: 7 samples per track (< 12) and measured < declared,
-  // so the declaration is still kept (no premature lowering).
+  // First cycle: the first window already carries 7 measured
+  // segments, so the first master a viewer can fetch is already
+  // corrected from actual samples, not the origin declaration.
+  // (peak + 140k audio) * 1.15 = 1.057M / 3.418M / 4.359M.
   await session.updateAll(cycleEntries(100));
   let master = storage.objects.get('hls-test/madrid/master.m3u8');
-  let bandwidths = [...master.matchAll(/BANDWIDTH=(\d+)/g)].map(m => Number(m[1]));
-  assert.deepEqual(bandwidths, MADRID.map(q => q.declared),
-    'declared kept until enough samples');
+  let bandwidths = [...master.matchAll(/(?:^|[:,])BANDWIDTH=(\d+)/gm)].map(m => Number(m[1]));
+  assert.deepEqual(bandwidths, [1_060_000, 3_420_000, 4_360_000],
+    'measured from the first master, declaration never published');
+  assert.match(master, /AVERAGE-BANDWIDTH=\d+/);
 
-  // Advance until >= 12 distinct segments measured per track.
+  // Advance further; the rolling measured value stays put.
   for (let cycle = 1; cycle <= 6; cycle++) {
     clock += 6000; // past the 5s master-republish throttle
     await session.updateAll(cycleEntries(100 + cycle));
   }
   master = storage.objects.get('hls-test/madrid/master.m3u8');
-  bandwidths = [...master.matchAll(/BANDWIDTH=(\d+)/g)].map(m => Number(m[1]));
-  // (peak + 140k audio) * 1.15 = 1.057M / 3.418M / 4.359M, each below
-  // its resolution floor, so the floors publish: 1.10 / 3.50 / 4.50.
-  assert.deepEqual(bandwidths, MADRID.map(q => q.floor));
+  bandwidths = [...master.matchAll(/(?:^|[:,])BANDWIDTH=(\d+)/gm)].map(m => Number(m[1]));
+  assert.deepEqual(bandwidths, [1_060_000, 3_420_000, 4_360_000]);
   for (let i = 0; i < 3; i++) {
     const ratio = bandwidths[i] / MADRID[i].peak;
     assert.ok(ratio > 1.15 && ratio < 1.45,
@@ -117,17 +118,22 @@ test('Madrid BANDWIDTH: declared floor no longer sticks, measured peak + audio +
 });
 
 test('BANDWIDTH floor never exceeds a genuinely lower declaration; no resolution means no floor', () => {
-  assert.equal(bandwidthFloor({ RESOLUTION: '1920x1080', BANDWIDTH: '7940000' }), 4_500_000);
+  assert.equal(bandwidthFloor({ RESOLUTION: '1920x1080', BANDWIDTH: '7940000' }), 4_200_000);
   assert.equal(bandwidthFloor({ RESOLUTION: '1920x1080', BANDWIDTH: '3000000' }), 3_000_000);
   assert.equal(bandwidthFloor({ BANDWIDTH: '7940000' }), 0);
   // Measured above declared still raises (previous origin shape).
   const publisher = { peakBitrate: 5_125_000, sampleCount: 7 };
   assert.equal(correctedBandwidth(
     { RESOLUTION: '1280x720', BANDWIDTH: '4596000' }, publisher, 139_583), 6_060_000);
-  // Too few samples and measured below declared: declaration kept.
+  // Too few samples (< first window) and measured below declared:
+  // declaration kept only until the first window is measured.
   assert.equal(correctedBandwidth(
     { RESOLUTION: '1280x720', BANDWIDTH: '5970000' },
-    { peakBitrate: 2_832_000, sampleCount: 7 }, AUDIO_PEAK), 5_970_000);
+    { peakBitrate: 2_832_000, sampleCount: 6 }, AUDIO_PEAK), 5_970_000);
+  // At 7 samples the measured value replaces the declaration.
+  assert.equal(correctedBandwidth(
+    { RESOLUTION: '1280x720', BANDWIDTH: '5970000' },
+    { peakBitrate: 2_832_000, sampleCount: 7 }, AUDIO_PEAK), 3_420_000);
 });
 
 test('peak estimate: one anomalous segment cannot lock BANDWIDTH (p98, rolling)', () => {
