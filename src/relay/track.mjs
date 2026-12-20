@@ -1,9 +1,28 @@
 import { SegmentWindow, renderMedia } from '../hls/window.mjs';
 
+// Bounded-concurrency runner shared across every track of a session, so
+// segment copies use the runner's full bandwidth in parallel without an
+// unbounded burst of downloads/uploads (each copy may buffer in memory
+// when the origin sends no content-length).
+export function createLimiter(limit = 8) {
+  let active = 0;
+  const queue = [];
+  const pump = () => {
+    while (active < limit && queue.length) {
+      active++;
+      const { task, resolve, reject } = queue.shift();
+      Promise.resolve().then(task).then(resolve, reject)
+        .finally(() => { active--; pump(); });
+    }
+  };
+  return task => new Promise((resolve, reject) => { queue.push({ task, resolve, reject }); pump(); });
+}
+
 // Storage operations are supplied by the caller. A playlist is published only
 // after every object it references has been copied successfully.
 export class TrackPublisher {
-  constructor({ capacity, playlistKey, storage, now = Date.now }) {
+  constructor({ capacity, playlistKey, storage, now = Date.now, limiter = createLimiter() }) {
+    this.limiter = limiter;
     this.window = new SegmentWindow(capacity);
     this.playlistKey = playlistKey;
     this.storage = storage;
@@ -14,26 +33,40 @@ export class TrackPublisher {
     this.targetDuration = null;
     this.maps = new Map();
     this.copied = new Map();
+    this.copying = new Map();
+    this.mapCopying = new Map();
   }
 
   async copySegment(source, generation) {
     const cached = this.copied.get(source.uri);
     if (cached) return cached;
-    const prefix = this.playlistKey.replace(/\.m3u8$/, '');
-    const extension = new URL(source.uri).pathname.match(/\.(ts|m4s|mp4|aac|mp3|webm)$/i)?.[0].toLowerCase() ?? '.bin';
-    const key = `${prefix}/g${generation}/s${source.sequence}${extension}`;
-    const uri = await this.storage.copy(source.uri, key);
-    let map = null;
-    if (source.map) {
-      if (!this.maps.has(source.map)) {
-        const mapUri = await this.storage.copy(source.map, `${prefix}/init-${this.maps.size}.mp4`);
-        this.maps.set(source.map, mapUri);
-      }
-      map = this.maps.get(source.map);
+    if (this.copying.has(source.uri)) return this.copying.get(source.uri);
+    const task = this.limiter(async () => {
+      const prefix = this.playlistKey.replace(/\.m3u8$/, '');
+      const extension = new URL(source.uri).pathname.match(/\.(ts|m4s|mp4|aac|mp3|webm)$/i)?.[0].toLowerCase() ?? '.bin';
+      const key = `${prefix}/g${generation}/s${source.sequence}${extension}`;
+      const [uri, map] = await Promise.all([
+        this.storage.copy(source.uri, key),
+        source.map ? this.copyMap(source.map, prefix) : null,
+      ]);
+      const copied = { uri, map, objectKey: key };
+      this.copied.set(source.uri, copied);
+      return copied;
+    }).finally(() => this.copying.delete(source.uri));
+    this.copying.set(source.uri, task);
+    return task;
+  }
+
+  async copyMap(mapUri, prefix) {
+    if (this.maps.has(mapUri)) return this.maps.get(mapUri);
+    if (!this.mapCopying.has(mapUri)) {
+      const index = this.maps.size + this.mapCopying.size;
+      this.mapCopying.set(mapUri,
+        this.storage.copy(mapUri, `${prefix}/init-${index}.mp4`)
+          .then(uri => { this.maps.set(mapUri, uri); return uri; })
+          .finally(() => this.mapCopying.delete(mapUri)));
     }
-    const copied = { uri, map, objectKey: key };
-    this.copied.set(source.uri, copied);
-    return copied;
+    return this.mapCopying.get(mapUri);
   }
 
   // Build the next window from an explicitly selected, already aligned
@@ -47,10 +80,8 @@ export class TrackPublisher {
     const next = new SegmentWindow(this.window.capacity);
     next.discontinuitySequence = discontinuitySequence;
     next.start = start;
-    for (const source of selected) {
-      const copied = await this.copySegment(source, generation);
-      next.append({ ...source, ...copied, sourceUri: source.uri });
-    }
+    const copiedAll = await Promise.all(selected.map(source => this.copySegment(source, generation)));
+    selected.forEach((source, i) => next.append({ ...source, ...copiedAll[i], sourceUri: source.uri }));
     const selectedKeys = new Set(next.segments.map(s => s.objectKey));
     const removed = this.window.segments.filter(s => !selectedKeys.has(s.objectKey));
     const body = renderMedia(next, { targetDuration: media.targetDuration, start });
@@ -101,19 +132,9 @@ export class TrackPublisher {
     next.nextSequence = this.window.nextSequence;
     next.discontinuitySequence = this.window.discontinuitySequence;
     const removed = [];
+    await Promise.all(incoming.map(source => this.copySegment(source, generation)));
     for (const source of incoming) {
-      const prefix = this.playlistKey.replace(/\.m3u8$/, '');
-      const extension = new URL(source.uri).pathname.match(/\.(ts|m4s|mp4|aac|mp3|webm)$/i)?.[0].toLowerCase() ?? '.bin';
-      const key = `${prefix}/g${generation}/s${source.sequence}${extension}`;
-      const uri = await this.storage.copy(source.uri, key);
-      let map = null;
-      if (source.map) {
-        if (!this.maps.has(source.map)) {
-          const mapUri = await this.storage.copy(source.map, `${prefix}/init-${this.maps.size}.mp4`);
-          this.maps.set(source.map, mapUri);
-        }
-        map = this.maps.get(source.map);
-      }
+      const { uri, map, objectKey: key } = this.copied.get(source.uri);
       removed.push(...next.append({ ...source, sequence: undefined, uri, map, objectKey: key, sourceUri: source.uri,
         discontinuity: source.discontinuity || discontinuity }));
       discontinuity = false;
@@ -131,14 +152,9 @@ export class TrackPublisher {
   }
 
   async collect() {
-    const remaining = [];
-    for (const item of this.pendingDeletes) {
-      if (item.after > this.now()) remaining.push(item);
-      else {
-        try { await this.storage.remove(item.key); }
-        catch { remaining.push(item); }
-      }
-    }
-    this.pendingDeletes = remaining;
+    const due = this.pendingDeletes.filter(item => item.after <= this.now());
+    this.pendingDeletes = this.pendingDeletes.filter(item => item.after > this.now());
+    const results = await Promise.allSettled(due.map(item => this.storage.remove(item.key)));
+    results.forEach((result, i) => { if (result.status === 'rejected') this.pendingDeletes.push(due[i]); });
   }
 }

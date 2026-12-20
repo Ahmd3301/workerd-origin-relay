@@ -474,3 +474,78 @@ test('live origin 10ns name timestamps keep full window and real-time PDT', asyn
     clock += 3840;
   }
 });
+
+test('deadline scheduling and a slow track do not freeze publishing', async () => {
+  // Scaled-down live origin: a new segment every 120ms poll period,
+  // segment copies taking 30ms each, and the audio playlist fetch
+  // taking 300ms for a stretch. Sleep-after-work scheduling published
+  // every cycle-time + segment-duration (batches, then a freeze); the
+  // deadline grid plus last-playlist reuse must keep publishing on
+  // period, with the full 7-segment window and sync under 50ms.
+  const objects = new Map();
+  const publishTimes = [];
+  let copying = 0;
+  let maxCopying = 0;
+  const started = Date.now();
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri, key) {
+      copying++; maxCopying = Math.max(maxCopying, copying);
+      await new Promise(resolve => setTimeout(resolve, 30));
+      copying--;
+      return this.publicUrl(key);
+    },
+    async publish(key, body) {
+      if (key.endsWith('track-1.m3u8') && objects.get(key) !== body) {
+        publishTimes.push(Date.now() - started);
+      }
+      objects.set(key, body);
+    },
+    async remove() {},
+  };
+  const base = 133000000000000000n;
+  const segName = (index, offset) =>
+    `${base + BigInt(index) * 384000000n + BigInt(offset)}.ts`;
+  const timed = (firstIndex, offset, sequence) => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
+    ...Array.from({ length: 15 }, (_, i) =>
+      `#EXTINF:3.84,\n${segName(firstIndex + i, offset)}`),
+  ].join('\n');
+  const cycleAt = () => Math.floor((Date.now() - started) / 120);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 1500);
+  await pollSession({
+    session: new PlaylistSession({ baseKey: 'deadline', capacity: 7, storage }),
+    source: 'https://example.test/master.m3u8',
+    signal: controller.signal,
+    periodMs: 120,
+    playlistTimeoutMs: 50,
+    async readPlaylist(url) {
+      if (url.endsWith('master.m3u8')) {
+        return '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="audio.m3u8"\n' +
+          '#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a"\nvideo.m3u8';
+      }
+      const cycle = cycleAt();
+      if (url.endsWith('audio.m3u8')) {
+        const elapsed = Date.now() - started;
+        if (elapsed > 360 && elapsed < 900) {
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
+        return timed(cycle + 1, 2892222, 712 + cycle);
+      }
+      return timed(cycle, 0, 700 + cycle);
+    },
+  });
+  assert.ok(publishTimes.length >= 5, `only ${publishTimes.length} publishes`);
+  const gaps = publishTimes.slice(1).map((time, i) => time - publishTimes[i]);
+  assert.ok(Math.max(...gaps) <= 400, `publish gaps ${gaps.join(',')}ms`);
+  assert.ok(maxCopying > 1 && maxCopying <= 8, `copy concurrency ${maxCopying}`);
+  const bodies = [...objects.entries()]
+    .filter(([key]) => key.includes('/track-')).map(([, body]) => body);
+  assert.equal(bodies.length, 2);
+  const parsedBodies = bodies.map(body => parseMedia(body, 'https://cdn.test/'));
+  for (const parsed of parsedBodies) assert.equal(parsed.segments.length, 7);
+  const firsts = parsedBodies.map(parsed => parsed.segments[0]);
+  const pdt = firsts.map(segment => Date.parse(segment.programDateTime));
+  assert.ok(Math.abs(pdt[0] - pdt[1]) < 50, `PDT skew ${Math.abs(pdt[0] - pdt[1])}ms`);
+});
