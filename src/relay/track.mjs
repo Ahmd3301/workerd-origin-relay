@@ -32,6 +32,38 @@ export function createLimiter(limit = 8) {
 // bytes grow, to roughly 0.4 GB per 6-track channel at the measured
 // bitrates, deleted in full when the session stops.
 export const DEFAULT_RETENTION_SECONDS = 240;
+// Explicit floor, in segments, on top of the seconds above: a segment
+// object must survive at least this many segment durations after it
+// leaves the published window, whatever duration the origin uses.
+// 240s alone is ~62 segments at 3.84s but only 40 at 6s; the floor
+// makes the guarantee duration-independent (6s segments are kept
+// 360s, 2s segments still get the full 240s = 120 segments).
+export const MIN_RETENTION_SEGMENTS = 60;
+
+export function retentionSecondsFor(duration, retentionSeconds = DEFAULT_RETENTION_SECONDS) {
+  const bySegments = Number.isFinite(duration) && duration > 0
+    ? MIN_RETENTION_SEGMENTS * duration : 0;
+  return Math.max(retentionSeconds, bySegments);
+}
+
+// Rolling bitrate samples per track (one per distinct segment URI).
+// The old estimator kept a monotonic session-lifetime maximum, so a
+// single anomalous segment (a short EXTINF carrying a full segment's
+// bytes, a discontinuity segment, a scene-change spike) set the
+// published BANDWIDTH forever. Samples now expire after this many
+// segments (~15 minutes at 3.84s) and the peak estimate is a high
+// percentile, so one outlier cannot lock the value, while a
+// sustained match peak still registers within a few segments.
+export const BITRATE_SAMPLE_WINDOW = 240;
+export const BITRATE_PEAK_PERCENTILE = 0.98;
+
+export function peakBitrateEstimate(samples) {
+  if (!samples.length) return 0;
+  const sorted = [...samples].sort((a, b) => a - b);
+  const index = Math.min(sorted.length - 1,
+    Math.ceil(BITRATE_PEAK_PERCENTILE * sorted.length) - 1);
+  return sorted[Math.max(0, index)];
+}
 
 export class TrackPublisher {
   constructor({ capacity, playlistKey, storage, now = Date.now, limiter = createLimiter(),
@@ -52,12 +84,40 @@ export class TrackPublisher {
     this.maps = new Map();
     this.copied = new Map();
     // Measured segment bitrates (bits/s) from copied byte counts, used
-    // by the session to correct the master's BANDWIDTH/CODECS. Peak is
-    // monotonic so the published value never flaps downwards.
-    this.peakBitrate = 0;
-    this.averageBitrate = 0;
+    // by the session to correct the master's BANDWIDTH/CODECS. One
+    // sample per distinct segment URI, rolling (see above).
+    this.bitrateSamples = new Map();
     this.copying = new Map();
     this.mapCopying = new Map();
+  }
+
+  get sampleCount() { return this.bitrateSamples.size; }
+
+  get peakBitrate() {
+    return peakBitrateEstimate([...this.bitrateSamples.values()]);
+  }
+
+  get averageBitrate() {
+    if (!this.bitrateSamples.size) return 0;
+    let total = 0;
+    for (const value of this.bitrateSamples.values()) total += value;
+    return total / this.bitrateSamples.size;
+  }
+
+  // Record one bitrate sample per distinct segment. Re-preparing the
+  // same window every poll cycle must not recount the same segments
+  // (the old code re-measured the whole window each cycle, which was
+  // harmless for a maximum but would bias any percentile/average).
+  recordBitrateSamples(selected, copiedAll) {
+    selected.forEach((source, i) => {
+      const bytes = copiedAll[i]?.bytes;
+      if (!Number.isFinite(bytes) || bytes <= 0 || !(source.duration > 0)) return;
+      if (this.bitrateSamples.has(source.uri)) return;
+      this.bitrateSamples.set(source.uri, bytes * 8 / source.duration);
+      while (this.bitrateSamples.size > BITRATE_SAMPLE_WINDOW) {
+        this.bitrateSamples.delete(this.bitrateSamples.keys().next().value);
+      }
+    });
   }
 
   async copySegment(source, generation) {
@@ -119,15 +179,7 @@ export class TrackPublisher {
     selected.forEach((source, i) => next.append({ ...source, ...copiedAll[i], sourceUri: source.uri }));
     const selectedKeys = new Set(next.segments.map(s => s.objectKey));
     const removed = this.window.segments.filter(s => !selectedKeys.has(s.objectKey));
-    const bitrates = selected.map((source, i) => {
-      const bytes = copiedAll[i].bytes;
-      return Number.isFinite(bytes) && bytes > 0 && source.duration > 0
-        ? bytes * 8 / source.duration : null;
-    }).filter(value => value !== null);
-    if (bitrates.length) {
-      this.peakBitrate = Math.max(this.peakBitrate, ...bitrates);
-      this.averageBitrate = bitrates.reduce((a, b) => a + b, 0) / bitrates.length;
-    }
+    this.recordBitrateSamples(selected, copiedAll);
     const body = renderMedia(next, { targetDuration: targetDuration ?? media.targetDuration, start });
     const changed = body !== this.lastBody;
     return { media, selected, next, removed, body, generation, changed };
@@ -174,7 +226,9 @@ export class TrackPublisher {
     next.nextSequence = this.window.nextSequence;
     next.discontinuitySequence = this.window.discontinuitySequence;
     const removed = [];
-    await Promise.all(incoming.map(source => this.copySegment(source, generation)));
+    const copiedIncoming = await Promise.all(
+      incoming.map(source => this.copySegment(source, generation)));
+    this.recordBitrateSamples(incoming, copiedIncoming);
     for (const source of incoming) {
       const { uri, map, objectKey: key } = this.copied.get(source.uri);
       removed.push(...next.append({ ...source, sequence: undefined, uri, map, objectKey: key, sourceUri: source.uri,
@@ -206,7 +260,9 @@ export class TrackPublisher {
           queued.has(segment.objectKey)) continue;
       queued.add(segment.objectKey);
       this.pendingDeletes.push({
-        key: segment.objectKey, after: this.now() + this.retentionSeconds * 1000 });
+        key: segment.objectKey,
+        after: this.now() +
+          retentionSecondsFor(segment.duration, this.retentionSeconds) * 1000 });
     }
   }
 

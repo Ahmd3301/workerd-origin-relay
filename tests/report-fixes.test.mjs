@@ -218,7 +218,8 @@ test('TARGETDURATION and EXT-X-START are unified across renditions', async () =>
     starts.add(body.match(/#EXT-X-START:TIME-OFFSET=(-?[0-9.]+)/)?.[1]);
   }
   assert.deepEqual([...targets], ['4'], 'one target duration (ceil of 3.84s)');
-  assert.deepEqual([...starts], ['-12'], 'one start offset, not -12 vs -23.040');
+  assert.deepEqual([...starts], ['-4.480'],
+    'one engine-owned start offset (one 3.84s segment + 0.64 margin), not origin -12 vs -23.040');
 });
 
 test('retention keeps segments ~4.5 minutes, deletes in one batch, never deletes referenced objects', async () => {

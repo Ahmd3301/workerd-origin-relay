@@ -306,7 +306,9 @@ test('aligned atomic publishing keeps audio and video windows in sync', async ()
     const pdtSkewMs = Math.abs(Date.parse(a.programDateTime) - Date.parse(b.programDateTime));
     assert.ok(pdtSkewMs < 50, `PDT skew ${pdtSkewMs}ms must stay under 50ms`);
     for (const body of bodies) {
-      assert.match(body, /#EXT-X-START:TIME-OFFSET=-7\.680,PRECISE=YES/);
+      // Engine-owned low-latency start: one segment + margin, not the
+      // origin's -12 clamped to the 3-segment window (-7.680).
+      assert.match(body, /#EXT-X-START:TIME-OFFSET=-4\.480,PRECISE=YES/);
       assert.match(body, /#EXT-X-DISCONTINUITY-SEQUENCE:95028/);
       assert.equal(parseMedia(body, 'https://cdn.test/').segments.length, 3);
     }
@@ -364,7 +366,9 @@ test('untimed subtitle track does not cut audio window to sequence overlap', asy
       `first PDT spread ${Math.max(...pdt) - Math.min(...pdt)}ms`);
     assert.equal(new Set(firsts.map(segment => segment.sequence)).size, 1);
     for (const body of bodies) {
-      assert.match(body, /#EXT-X-START:TIME-OFFSET=-23\.040,PRECISE=YES/);
+      // Not the origin's -25 clamped to -23.040 (six segments behind):
+      // the engine's own start, one segment + margin.
+      assert.match(body, /#EXT-X-START:TIME-OFFSET=-4\.480,PRECISE=YES/);
     }
   }
 });

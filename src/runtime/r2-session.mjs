@@ -61,8 +61,9 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, r
         session, source, signal,
         // Playlists are tiny and on the publish critical path: 5s, not the
         // 15s a multi-megabyte segment gets. The poll loop additionally
-        // stops waiting for a late track after 2.5s and reuses its last
-        // playlist, so one slow rendition cannot freeze the others.
+        // stops waiting for a late track after 800ms and reuses its last
+        // playlist, so one slow rendition cannot freeze the others or
+        // add seconds to the publish lag.
         readPlaylist: async url => (await readResponse(url, signal, headers, fetchImpl, 5000)).text(),
         ...options,
       });

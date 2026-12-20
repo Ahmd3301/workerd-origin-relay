@@ -3,10 +3,44 @@ import { renderMaster } from '../hls/window.mjs';
 import { TrackPublisher, createLimiter } from './track.mjs';
 
 
-// EXT-X-START is copied from the origin, whose window is longer than
-// the published one; an offset pointing before the published window
-// start (origin -25s against a 7x3.84s window) leaves renditions that
-// cannot cover the start point. Clamp it inside the published window.
+// EXT-X-START is NOT copied from the origin any more. The origin's
+// offset describes its own long window (video -12s, subtitles -25s on
+// one origin; every rendition <= -23.04s on the Madrid origin, which
+// the old clamp turned into -23.040 = six whole segments behind the
+// published live edge). Inheriting it made the viewer start that far
+// behind, on top of the publish lag.
+//
+// The published offset is the engine's own, identical on every
+// rendition: one segment duration plus a small margin. The segment
+// duration is a hard floor for stable playback, not a preference:
+// segments arrive whole, one every refDuration, so a viewer closer
+// than one segment to the live edge reaches the edge before the next
+// segment can exist and stalls once per segment. The margin covers
+// the player's playlist reload + segment fetch after the next
+// segment is published. At 3.84s segments the offset is
+// -(3.84 + 0.64) = -4.480s; total latency behind the source live
+// edge is that plus the publish lag (detection + copy + publish),
+// which the poll loop now budgets at well under a second.
+export function startOffsetSeconds(refDuration, windowDuration) {
+  if (!Number.isFinite(refDuration) || refDuration <= 0) return null;
+  const margin = Math.max(0.5, refDuration / 6);
+  let offset = refDuration + margin;
+  if (Number.isFinite(windowDuration) && windowDuration > 0) {
+    // Never point before the published window start.
+    offset = Math.min(offset, Math.max(refDuration / 2, windowDuration - 0.01));
+  }
+  return offset;
+}
+
+function liveStartValue(refDuration, windowDuration, overrideSeconds) {
+  const offset = Number.isFinite(overrideSeconds) && overrideSeconds > 0
+    ? overrideSeconds : startOffsetSeconds(refDuration, windowDuration);
+  if (!offset) return null;
+  return `TIME-OFFSET=${(-offset).toFixed(3)},PRECISE=YES`;
+}
+
+// Ended (VOD) playlists keep the origin's start, clamped inside the
+// published window: a live-edge offset would skip most of the asset.
 function clampStart(start, capacity, refDuration) {
   if (!start) return start;
   const match = start.match(/TIME-OFFSET=(-?[0-9.]+)/);
@@ -17,12 +51,7 @@ function clampStart(start, capacity, refDuration) {
   return start.replace(/TIME-OFFSET=-?[0-9.]+/, `TIME-OFFSET=${limit.toFixed(3)}`);
 }
 
-// One EXT-X-START for every rendition. The origin gave video -12s and
-// subtitles -25s, so renditions disagreed about where playback starts.
-// Take the least-negative (closest to the live edge) clamped offset
-// any rendition declared and publish that same value on all of them;
-// invent none when the origin declares none.
-function commonStartValue(parsed, capacity, refDuration) {
+function originStartValue(parsed, capacity, refDuration) {
   let best = null;
   for (const { media } of parsed) {
     const clamped = clampStart(media.start, capacity, refDuration);
@@ -35,6 +64,58 @@ function commonStartValue(parsed, capacity, refDuration) {
     }
   }
   return best?.value ?? null;
+}
+
+// BANDWIDTH correction. Root cause of the Madrid overstatement
+// (announced 1.69/5.97/7.94 Mbps against measured peak samples of
+// 0.779/2.832/3.650 Mbps): the old code only ever raised BANDWIDTH
+// above the origin's declaration (`if (measured > declared)`) and
+// never lowered it, so an origin that declares its encoder maximum
+// rather than its real peak kept that inflated value forever. A
+// monotonic session-lifetime peak (see track.mjs) and adding a
+// separately-monotonic audio peak made the measured side sticky-high
+// as well.
+//
+// Now, once enough distinct segments have been measured, the
+// published value is the measured peak (video + its audio group)
+// plus headroom, whether that is above or below the declaration,
+// with a per-resolution floor so a quiet stretch of play cannot
+// publish a value a full-match peak would break. The floor never
+// exceeds the origin's own declaration when one exists: an origin
+// declaring less than the floor is a genuinely lower-bitrate ladder,
+// not a quiet match. Before enough samples exist the declaration is
+// kept, except that a clearly higher measurement still raises it
+// (the previous origin declared 4.596 Mbps for a 720p rendition
+// measured peaking at 5.125 Mbps before audio).
+export const BANDWIDTH_HEADROOM = 1.15;
+export const BANDWIDTH_MIN_SAMPLES = 12;
+export const BANDWIDTH_RAISE_MIN_SAMPLES = 4;
+const RESOLUTION_BANDWIDTH_FLOORS = [
+  [360, 1_100_000], [540, 2_200_000], [720, 3_500_000],
+  [1080, 4_500_000], [1440, 7_000_000], [Infinity, 10_000_000],
+];
+
+export function bandwidthFloor(attrs) {
+  const match = /^\d+x(\d+)$/.exec(attrs.RESOLUTION ?? '');
+  if (!match) return 0;
+  const height = Number(match[1]);
+  const floor = RESOLUTION_BANDWIDTH_FLOORS.find(([max]) => height <= max)[1];
+  const declared = Number(attrs.BANDWIDTH) || 0;
+  return declared > 0 ? Math.min(floor, declared) : floor;
+}
+
+export function correctedBandwidth(attrs, publisher, audioPeak) {
+  const declared = Number(attrs.BANDWIDTH) || 0;
+  if (!publisher || !(publisher.peakBitrate > 0)) return declared;
+  const measured = Math.ceil(
+    (publisher.peakBitrate + (audioPeak || 0)) * BANDWIDTH_HEADROOM / 10000) * 10000;
+  if (publisher.sampleCount >= BANDWIDTH_MIN_SAMPLES) {
+    return Math.max(measured, bandwidthFloor(attrs));
+  }
+  if (publisher.sampleCount >= BANDWIDTH_RAISE_MIN_SAMPLES && measured > declared) {
+    return measured;
+  }
+  return declared;
 }
 
 // Drop repeated segment URIs from one origin playlist before any
@@ -103,7 +184,7 @@ function calibrateTimes(media, times) {
 // Network transport and scheduling are deliberately supplied by its caller.
 export class PlaylistSession {
   constructor({ baseKey, storage, capacity, now = Date.now, masterRepublishMs = 60000,
-    retentionSeconds, collectIntervalMs = 30000 }) {
+    retentionSeconds, collectIntervalMs = 30000, startOffsetSeconds = null }) {
     if (!Number.isFinite(masterRepublishMs) || masterRepublishMs < 0) {
       throw new Error('Invalid master republish interval');
     }
@@ -132,6 +213,12 @@ export class PlaylistSession {
     this.collectIntervalMs = collectIntervalMs;
     this.lastCollectAt = null;
     this.masterSignature = null;
+    // Optional EXT-X-START magnitude override (seconds behind the
+    // published live edge); null derives it from the segment duration.
+    this.startOffsetSeconds = startOffsetSeconds;
+    // Median segment duration of the last cycle, for the poll loop's
+    // boundary-aligned scheduling.
+    this.refDuration = null;
     this.collecting = null;
     this.closed = false;
     this.cleaning = null;
@@ -229,7 +316,11 @@ export class PlaylistSession {
       return media.segments.map(segment => segment.startTime ??
         offset + segment.sequence * refDuration);
     });
-    const referenceIndex = trackTimes.findIndex(times => times !== null);
+    let referenceIndex = trackTimes.findIndex((times, i) =>
+      times !== null && parsed[i].track.kind !== 'subtitles');
+    if (referenceIndex === -1) {
+      referenceIndex = trackTimes.findIndex(times => times !== null);
+    }
     let selections;
     if (referenceIndex === -1) {
       // No timestamps anywhere: origin media sequences are the shared
@@ -272,10 +363,21 @@ export class PlaylistSession {
         const shift = refEnd - end;
         return times.map(time => time + shift);
       });
+      // Subtitles never hold the live edge back: a subtitle track
+      // running a segment behind the video used to delay every
+      // rendition by that segment. It is cut to the common window
+      // below and simply publishes fewer segments until it catches up.
       const timedEnds = alignedTimes
-        .map((times, index) => times === null ? null
+        .map((times, index) => times === null ||
+            parsed[index].track.kind === 'subtitles' ? null
           : times.at(-1) + parsed[index].media.segments.at(-1).duration)
         .filter(end => end !== null);
+      if (!timedEnds.length) {
+        timedEnds.push(...alignedTimes
+          .map((times, index) => times === null ? null
+            : times.at(-1) + parsed[index].media.segments.at(-1).duration)
+          .filter(end => end !== null));
+      }
       const commonEnd = Math.min(...timedEnds);
       const commonStart = commonEnd - capacity * refDuration;
       if (this.timelineOrigin !== null && commonEnd < this.timelineOrigin) {
@@ -403,10 +505,21 @@ export class PlaylistSession {
     // the origin declared target 6 on video/audio and 4 on subtitles
     // (segments are 3.84s), and START -12s vs -25s. The published
     // target is the ceiling of the longest segment anywhere, which
-    // satisfies the HLS rule for every track at once.
+    // satisfies the HLS rule for every track at once. The window
+    // stays at capacity (7) segments: with EXT-X-START near the live
+    // edge the window length is rewind/stall-recovery buffer, not
+    // latency, and shrinking it would only hurt ABR switches and
+    // players that ignore EXT-X-START.
     const commonTarget = Math.ceil(Math.max(refDuration,
       ...parsed.flatMap(({ media }) => media.segments.map(s => s.duration))));
-    const start = commonStartValue(parsed, capacity, refDuration);
+    this.refDuration = refDuration;
+    const windowDuration = Math.min(...selections
+      .filter((selected, i) => selected.length &&
+        parsed[i].track.kind !== 'subtitles')
+      .map(selected => selected.reduce((sum, s) => sum + s.duration, 0)));
+    const start = parsed.some(({ media }) => media.ended)
+      ? originStartValue(parsed, capacity, refDuration)
+      : liveStartValue(refDuration, windowDuration, this.startOffsetSeconds);
     const settled = await Promise.allSettled(parsed.map(({ track, media }, index) => {
       const selected = selections[index];
       if (!selected.length) throw new Error('Empty rendition window');
@@ -485,10 +598,11 @@ export class PlaylistSession {
   //   auto-selects a subtitle track whose failure could kill
   //   playback; variants lose SUBTITLES="..." when no valid
   //   rendition remains in that group;
-  // - BANDWIDTH is at least the measured peak segment bitrate of
-  //   the variant plus its audio group, plus 15% headroom, rounded
-  //   up (the origin declared 4,596,000 for a 720p rendition
-  //   measured peaking at 5,131,000 before audio);
+  // - BANDWIDTH is the measured peak segment bitrate of the variant
+  //   plus its audio group, plus 15% headroom, rounded up, with a
+  //   per-resolution floor; it replaces the origin declaration in
+  //   both directions once enough segments are measured (see
+  //   correctedBandwidth above for the Madrid root cause);
   // - CODECS mp4a.40.5 (HE-AAC) is corrected to mp4a.40.2 (AAC-LC)
   //   when the measured audio bitrate is far above HE-AAC territory
   //   (>80 kbps average; this origin's audio measures ~96 kbps AAC
@@ -529,11 +643,8 @@ export class PlaylistSession {
       }
       const publisher = trackFor(variant.uri)?.publisher;
       const audioPeak = attrs.AUDIO ? (audioPeakByGroup.get(attrs.AUDIO) ?? 0) : 0;
-      if (publisher?.peakBitrate > 0) {
-        const measured = Math.ceil((publisher.peakBitrate + audioPeak) * 1.15 / 10000) * 10000;
-        const declared = Number(attrs.BANDWIDTH) || 0;
-        if (measured > declared) attrs.BANDWIDTH = String(measured);
-      }
+      const corrected = correctedBandwidth(attrs, publisher, audioPeak);
+      if (corrected > 0) attrs.BANDWIDTH = String(corrected);
       const audioAverage = attrs.AUDIO ? (audioAverageByGroup.get(attrs.AUDIO) ?? 0) : 0;
       if (attrs.CODECS && audioAverage > 80000) {
         attrs.CODECS = attrs.CODECS.replace(/mp4a\.40\.5(?![0-9])/g, 'mp4a.40.2');
