@@ -14,7 +14,9 @@ test('object storage writes media and playlists with distinct cache metadata', a
   await storage.publish('session/master.m3u8', '#EXTM3U');
   await storage.remove('session/a.ts');
   assert.equal(calls[0].input.ContentLength, 3);
-  assert.match(calls[1].input.CacheControl, /s-maxage=3/);
+  // A media playlist is rewritten as the live window advances; any shared
+  // cache storing it freezes MEDIA-SEQUENCE for the player.
+  assert.equal(calls[1].input.CacheControl, 'no-store');
   assert.match(calls[2].input.CacheControl, /10800/);
   assert.equal(calls[3].input.Key, 'session/a.ts');
 });
