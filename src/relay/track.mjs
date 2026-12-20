@@ -20,8 +20,26 @@ export function createLimiter(limit = 8) {
 
 // Storage operations are supplied by the caller. A playlist is published only
 // after every object it references has been copied successfully.
+// How long a segment object stays in storage after it leaves the
+// published window. The old formula (capacity x origin targetDuration
+// + targetDuration, ~48s for 7x3.84s with target 6) kept only ~15-19
+// segments (~58-73s) in R2: a viewer stalled or rewound by more than
+// ~35-45s asked for segments that were already deleted and got 404.
+// 240s after leaving the window keeps ~69 segments (~4.5 minutes
+// total) per track. The number of R2 delete operations does not grow
+// with retention (still one delete per segment, just later, and the
+// session batches them into one DeleteObjects call); only stored
+// bytes grow, to roughly 0.4 GB per 6-track channel at the measured
+// bitrates, deleted in full when the session stops.
+export const DEFAULT_RETENTION_SECONDS = 240;
+
 export class TrackPublisher {
-  constructor({ capacity, playlistKey, storage, now = Date.now, limiter = createLimiter() }) {
+  constructor({ capacity, playlistKey, storage, now = Date.now, limiter = createLimiter(),
+    retentionSeconds = DEFAULT_RETENTION_SECONDS }) {
+    if (!Number.isFinite(retentionSeconds) || retentionSeconds < 0) {
+      throw new Error('Invalid retention');
+    }
+    this.retentionSeconds = retentionSeconds;
     this.limiter = limiter;
     this.window = new SegmentWindow(capacity);
     this.playlistKey = playlistKey;
@@ -33,6 +51,11 @@ export class TrackPublisher {
     this.targetDuration = null;
     this.maps = new Map();
     this.copied = new Map();
+    // Measured segment bitrates (bits/s) from copied byte counts, used
+    // by the session to correct the master's BANDWIDTH/CODECS. Peak is
+    // monotonic so the published value never flaps downwards.
+    this.peakBitrate = 0;
+    this.averageBitrate = 0;
     this.copying = new Map();
     this.mapCopying = new Map();
   }
@@ -45,11 +68,15 @@ export class TrackPublisher {
       const prefix = this.playlistKey.replace(/\.m3u8$/, '');
       const extension = new URL(source.uri).pathname.match(/\.(ts|m4s|mp4|aac|mp3|webm)$/i)?.[0].toLowerCase() ?? '.bin';
       const key = `${prefix}/g${generation}/s${source.sequence}${extension}`;
-      const [uri, map] = await Promise.all([
+      const [result, map] = await Promise.all([
         this.storage.copy(source.uri, key),
         source.map ? this.copyMap(source.map, prefix) : null,
       ]);
-      const copied = { uri, map, objectKey: key };
+      // storage.copy may return just the public URL (older adapters)
+      // or { uri, bytes } when it knows the copied size.
+      const uri = typeof result === 'string' ? result : result.uri;
+      const bytes = typeof result === 'string' ? null : (result.bytes ?? null);
+      const copied = { uri, map, objectKey: key, bytes };
       this.copied.set(source.uri, copied);
       return copied;
     }).finally(() => this.copying.delete(source.uri));
@@ -73,7 +100,15 @@ export class TrackPublisher {
   // segment list without publishing or committing anything. The session
   // prepares every track first and only then publishes all playlists, so
   // no rendition can advance a segment ahead of the others.
-  async prepare(media, selected, { discontinuitySequence = 0, start = null } = {}) {
+  async prepare(media, selected, { discontinuitySequence = 0, start = null, targetDuration = null } = {}) {
+    // Last line of defence for the published playlist, whatever the
+    // caller selected: never publish the same segment URI twice under
+    // two sequence numbers (hls.js answers with levelParsingError and
+    // the viewer sees the same seconds twice), and never publish a
+    // sequence jump (a missing source segment) without renumbering
+    // contiguously and marking a discontinuity. PROGRAM-DATE-TIME,
+    // already attached by the session, keeps cross-track sync.
+    selected = sanitizeSelection(selected);
     let generation = this.generation;
     if (this.lastSource && selected.length &&
         selected.at(-1).sequence < this.lastSource.sequence) generation++;
@@ -84,7 +119,16 @@ export class TrackPublisher {
     selected.forEach((source, i) => next.append({ ...source, ...copiedAll[i], sourceUri: source.uri }));
     const selectedKeys = new Set(next.segments.map(s => s.objectKey));
     const removed = this.window.segments.filter(s => !selectedKeys.has(s.objectKey));
-    const body = renderMedia(next, { targetDuration: media.targetDuration, start });
+    const bitrates = selected.map((source, i) => {
+      const bytes = copiedAll[i].bytes;
+      return Number.isFinite(bytes) && bytes > 0 && source.duration > 0
+        ? bytes * 8 / source.duration : null;
+    }).filter(value => value !== null);
+    if (bitrates.length) {
+      this.peakBitrate = Math.max(this.peakBitrate, ...bitrates);
+      this.averageBitrate = bitrates.reduce((a, b) => a + b, 0) / bitrates.length;
+    }
+    const body = renderMedia(next, { targetDuration: targetDuration ?? media.targetDuration, start });
     const changed = body !== this.lastBody;
     return { media, selected, next, removed, body, generation, changed };
   }
@@ -95,14 +139,8 @@ export class TrackPublisher {
     this.lastSource = prepared.selected.at(-1) ?? this.lastSource;
     this.targetDuration = prepared.media.targetDuration;
     this.lastBody = prepared.body;
-    const retentionMs = 1000 * (Math.max(prepared.media.targetDuration,
-      ...prepared.next.segments.map(s => s.duration)) * prepared.next.capacity +
-      prepared.media.targetDuration);
-    for (const segment of prepared.removed) {
-      if (segment.objectKey) {
-        this.pendingDeletes.push({ key: segment.objectKey, after: this.now() + retentionMs });
-      }
-    }
+    this.scheduleDeletes(prepared.removed,
+      new Set(prepared.next.segments.map(s => s.objectKey)));
   }
 
   async update(media) {
@@ -125,6 +163,10 @@ export class TrackPublisher {
         incoming = incoming.slice(-1);
       }
     }
+    // Never publish the same segment URI twice (see prepare()).
+    incoming = incoming.filter((source, i, all) =>
+      all.findIndex(other => other.uri === source.uri) === i &&
+      this.window.segments.every(s => s.sourceUri !== source.uri));
     if (!incoming.length) return false;
 
     const next = new SegmentWindow(this.window.capacity);
@@ -146,15 +188,85 @@ export class TrackPublisher {
     this.generation = generation;
     this.lastSource = incoming.at(-1);
     this.targetDuration = media.targetDuration;
-    const retentionMs = 1000 * (Math.max(media.targetDuration, ...next.segments.map(s => s.duration)) * next.capacity + media.targetDuration);
-    for (const segment of removed) this.pendingDeletes.push({ key: segment.objectKey, after: this.now() + retentionMs });
+    this.scheduleDeletes(removed, new Set(next.segments.map(s => s.objectKey)));
     return true;
   }
 
-  async collect() {
+  // Schedule evicted objects for deletion after the retention period.
+  // An object still referenced by the new window must never be
+  // scheduled: when a source repeats one segment URI (the subtitle
+  // track that pointed every entry at g0/s0.bin), the same objectKey
+  // was both "removed" and still published, retention deleted it
+  // under the live playlist, and the copy cache then prevented any
+  // re-copy, leaving a permanent 404 that killed hls.js.
+  scheduleDeletes(removed, stillReferenced) {
+    const queued = new Set(this.pendingDeletes.map(item => item.key));
+    for (const segment of removed) {
+      if (!segment.objectKey || stillReferenced.has(segment.objectKey) ||
+          queued.has(segment.objectKey)) continue;
+      queued.add(segment.objectKey);
+      this.pendingDeletes.push({
+        key: segment.objectKey, after: this.now() + this.retentionSeconds * 1000 });
+    }
+  }
+
+  dueDeleteKeys() {
     const due = this.pendingDeletes.filter(item => item.after <= this.now());
     this.pendingDeletes = this.pendingDeletes.filter(item => item.after > this.now());
-    const results = await Promise.allSettled(due.map(item => this.storage.remove(item.key)));
-    results.forEach((result, i) => { if (result.status === 'rejected') this.pendingDeletes.push(due[i]); });
+    return due;
   }
+
+  // Record the outcome of deleting due keys: failures are requeued for
+  // the next collect, successes evict the copy cache so a segment that
+  // reappears later is copied again instead of pointing at a deleted
+  // object forever.
+  finishDeletes(deletedKeys, failedItems) {
+    const deleted = new Set(deletedKeys);
+    for (const [uri, copied] of this.copied) {
+      if (deleted.has(copied.objectKey)) this.copied.delete(uri);
+    }
+    this.pendingDeletes.push(...failedItems);
+  }
+
+  async collect() {
+    const due = this.dueDeleteKeys();
+    if (!due.length) return;
+    const results = await Promise.allSettled(due.map(item => this.storage.remove(item.key)));
+    const deleted = [];
+    const failed = [];
+    results.forEach((result, i) => {
+      if (result.status === 'fulfilled') deleted.push(due[i].key);
+      else failed.push(due[i]);
+    });
+    this.finishDeletes(deleted, failed);
+  }
+}
+
+// Drop repeated source URIs and repair sequence gaps in one selected
+// window. A dropped repeat or a missing segment marks the next kept
+// segment as a discontinuity, and sequence numbers are renumbered to
+// run contiguously from the first kept segment whenever anything was
+// dropped or a jump was found.
+export function sanitizeSelection(selected) {
+  const seen = new Set();
+  const kept = [];
+  let broken = false;
+  let discontinuityNext = false;
+  for (const segment of selected) {
+    if (seen.has(segment.uri)) { broken = true; discontinuityNext = true; continue; }
+    seen.add(segment.uri);
+    const previous = kept.at(-1);
+    if (previous && Number.isSafeInteger(segment.sequence) &&
+        Number.isSafeInteger(previous.sequence) &&
+        segment.sequence !== previous.sequence + 1) {
+      broken = true;
+      discontinuityNext = true;
+    }
+    kept.push(discontinuityNext && kept.length
+      ? { ...segment, discontinuity: true } : segment);
+    discontinuityNext = false;
+  }
+  if (!broken || !kept.length) return kept;
+  const base = Number.isSafeInteger(kept[0].sequence) ? kept[0].sequence : 0;
+  return kept.map((segment, i) => ({ ...segment, sequence: base + i }));
 }

@@ -52,6 +52,10 @@ test('publisher starts at latest, fills, publishes before collecting', async () 
   assert.equal(events.filter(([type]) => type === 'remove').length, 0);
   clock = 30000;
   await track.collect();
+  assert.equal(events.filter(([type]) => type === 'remove').length, 0);
+  // Retention is 240s after a segment leaves the window.
+  clock = 240001;
+  await track.collect();
   assert.equal(events.filter(([type]) => type === 'remove').length, 1);
 });
 
@@ -240,8 +244,8 @@ test('advancing live source advances MEDIA-SEQUENCE, adds new and evicts old seg
   assert.doesNotMatch(latest, /s104\.ts|s105\.ts|s106\.ts/);
   assert.equal(track.window.segments.length, 3);
   assert.equal(track.lastSource.sequence, 109);
-  // Evicted segment objects are deleted once their retention passes.
-  clock += 60000;
+  // Evicted segment objects are deleted once their 240s retention passes.
+  clock += 300000;
   await track.collect();
   assert.deepEqual(removed.sort(), [
     'session/track-0/g0/s104.ts',

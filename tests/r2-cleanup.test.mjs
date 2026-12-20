@@ -111,7 +111,7 @@ test('cleanup without sweep deletes known keys only, other session untouched', a
   ]);
 });
 
-test('retention collect is unchanged: pending segment waits, then deletes alone', async () => {
+test('retention collect: pending segment waits out the 240s retention, then deletes alone', async () => {
   const objects = new Map();
   const storage = bucketStorage(objects);
   let clock = 0;
@@ -122,7 +122,7 @@ test('retention collect is unchanged: pending segment waits, then deletes alone'
   await session.collect();
   assert.ok(pending.every(key => objects.has(key)), 'not deleted before retention expires');
 
-  clock = 12001; // retention = capacity x target + target = 2x4s + 4s
+  clock = 240001; // retention = 240s after the segment leaves the window
   await session.collect();
   assert.ok(pending.every(key => !objects.has(key)), 'deleted once due');
   assert.ok(objects.has('hls-test/aaa/master.m3u8'));
