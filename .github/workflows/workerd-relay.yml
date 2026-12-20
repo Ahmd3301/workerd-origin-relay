@@ -51,7 +51,7 @@ jobs:
             chmod 0755 "$RUNNER_TEMP/cloudflared/cloudflared"
           fi
 
-      - name: Install workerd
+      - name: Install dependencies
         run: npm ci
 
       - name: Start relay, notify the bot, and stop cleanly
@@ -65,6 +65,14 @@ jobs:
           BOT_CALLBACK_SECRET: ${{ secrets.BOT_CALLBACK_SECRET }}
           ACTIONS_PUSH_TOKEN: ${{ github.token }}
           RUNTIME_SECONDS: '17820'
+          # Optional HLS engine (src/): when these secrets are set the
+          # relay process also serves POST /hls and publishes to R2.
+          # Without them the relay runs exactly as before.
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
           PUSH_TOKEN="$ACTIONS_PUSH_TOKEN"
@@ -75,7 +83,6 @@ jobs:
           echo "::add-mask::$RELAY_SHARED_KEY"
           echo "::add-mask::$BOT_CALLBACK_SECRET"
           echo "::add-mask::$PUSH_TOKEN"
-          node scripts/render-config.mjs
 
           push_current_branch() {
             local auth
@@ -95,7 +102,6 @@ jobs:
             if [ -n "$WORKER_PID" ]; then kill -TERM "$WORKER_PID" 2>/dev/null || true; fi
             if [ -n "$TUNNEL_PID" ]; then wait "$TUNNEL_PID" 2>/dev/null || true; fi
             if [ -n "$WORKER_PID" ]; then wait "$WORKER_PID" 2>/dev/null || true; fi
-            rm -f config.runtime.capnp
             printf 'inactive\n' > current-url.txt
             git add current-url.txt
             if ! git diff --cached --quiet; then
@@ -106,14 +112,14 @@ jobs:
           trap cleanup EXIT
           trap 'exit 130' INT TERM
 
-          ./node_modules/.bin/workerd serve config.runtime.capnp > workerd.log 2>&1 &
+          node scripts/relay-server.mjs > relay.log 2>&1 &
           WORKER_PID=$!
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8080/health >/dev/null; then break; fi
-            kill -0 "$WORKER_PID" 2>/dev/null || { echo "workerd stopped during startup"; exit 1; }
+            kill -0 "$WORKER_PID" 2>/dev/null || { echo "relay stopped during startup"; exit 1; }
             sleep 1
           done
-          curl -fsS http://127.0.0.1:8080/health >/dev/null || { echo "workerd health check failed"; exit 1; }
+          curl -fsS http://127.0.0.1:8080/health >/dev/null || { echo "relay health check failed"; exit 1; }
 
           "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8080 > cloudflared.log 2>&1 &
           TUNNEL_PID=$!
@@ -141,7 +147,7 @@ jobs:
           echo "Workerd relay is ready; the bot has been notified."
 
           for _ in $(seq 1 "$RUNTIME_SECONDS"); do
-            kill -0 "$WORKER_PID" 2>/dev/null || { echo "workerd exited"; exit 1; }
+            kill -0 "$WORKER_PID" 2>/dev/null || { echo "relay exited"; exit 1; }
             kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared exited"; exit 1; }
             sleep 1
           done

@@ -2,9 +2,26 @@
 
 ## Experimental HLS processing
 
-The new modules in `src/` provide playlist parsing, sliding windows, session
-coordination, polling and an R2 object-storage adapter. They are development
-components. The existing Workerd workflow remains unchanged.
+The modules in `src/` provide playlist parsing, sliding windows, session
+coordination, polling and an R2 object-storage adapter. They are wired into
+the existing GitHub Actions run path: `scripts/relay-server.mjs` is the
+process the workflow starts, serving the unchanged relay contract below and,
+when the R2 secrets are set, the HLS engine over the same authenticated
+channel:
+
+```text
+POST   /hls   { "u": "<master-playlist>", "o": "<origin>" }  -> 202 { masterUrl }
+GET    /hls                                                    -> { status, masterUrl }
+DELETE /hls                                                    -> { status: "stopped" }
+```
+
+All `/hls` calls need the same `x-relay-key` header and the same upstream /
+origin allowlists as the relay. The engine fetches playlists and segments
+with the stream's Origin/Referer, publishes them to R2, and one session runs
+at a time (a new source replaces the old). Without the R2 secrets
+(`R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_PUBLIC_BASE`, `R2_ACCESS_KEY_ID`,
+`R2_SECRET_ACCESS_KEY`) the relay starts exactly as before and `/hls`
+answers `503 hls_not_configured`.
 
 Run the local tests with `npm ci` followed by `npm test`.
 The **HLS development tests** workflow runs the same tests in GitHub Actions.

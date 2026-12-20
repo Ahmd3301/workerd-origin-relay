@@ -1,7 +1,12 @@
 # HLS development modules
 
-The processing modules are independent of the existing Workerd relay.
-They do not yet start a network service or connect to the Flash Bot.
+The processing modules are connected to the existing GitHub Actions run
+path through `scripts/relay-server.mjs`: the workflow starts that one Node
+process, which serves the Flash Bot relay contract unchanged and starts an
+HLS session on authenticated `POST /hls` (same key and allowlists), fetching
+the source with the stream's Origin/Referer and publishing to R2. `GET /hls`
+reports status and the public master URL; `DELETE /hls` stops the session.
+Without R2 secrets the engine is disabled and the relay is unaffected.
 
 ## Components
 
@@ -42,8 +47,8 @@ the actual source. The initial window length is a heuristic and can be
 overridden.
 
 R2 cache headers are requested by the adapter. CDN behavior depends on the
-custom domain and account settings. No live R2 or bot integration has been
-verified. The existing workflow continues to run the original relay.
+custom domain and account settings. Live R2 publication still requires validation against the actual source and
+bucket; the relay contract itself is covered by tests.
 
 ## R2 session runner
 
@@ -56,8 +61,8 @@ and `R2_PUBLIC_BASE`, plus an available R2 client identity in its runtime.
 Run `npm run r2:run -- <playlist-url> 7 60` in a configured environment.
 The master URL is printed after the tracks are published.
 
-The existing Flash Bot workflow is unchanged. This runner does not connect
-the bot or provision an R2 bucket. Objects under the unique session prefix
+This standalone runner remains for bounded development sessions; the workflow
+path above is the connected one. Neither provisions an R2 bucket. Objects under the unique session prefix
 remain in storage after the run, so their retention must be managed separately.
 
 ## Synthetic benchmark
