@@ -8,7 +8,13 @@ export class SegmentWindow {
   }
 
   append(segment) {
-    const item = { ...segment, sequence: this.nextSequence++ };
+    // A caller that aligns renditions on a shared timeline supplies the
+    // sequence explicitly so synchronized segments share one number
+    // across tracks; otherwise segments are numbered in arrival order.
+    const sequence = Number.isSafeInteger(segment.sequence) && segment.sequence >= 0
+      ? segment.sequence : this.nextSequence;
+    const item = { ...segment, sequence };
+    this.nextSequence = Math.max(this.nextSequence, sequence + 1);
     this.segments.push(item);
     const removed = [];
     while (this.segments.length > this.capacity) {
@@ -27,7 +33,7 @@ export class SegmentWindow {
   }
 }
 
-export function renderMedia(window, { targetDuration, ended = false } = {}) {
+export function renderMedia(window, { targetDuration, ended = false, start = null } = {}) {
   const { segments, discontinuitySequence } = window.snapshot();
   const target = Math.ceil(Math.max(targetDuration || 1, ...segments.map(segment => segment.duration)));
   const lines = [
@@ -35,6 +41,8 @@ export function renderMedia(window, { targetDuration, ended = false } = {}) {
     `#EXT-X-MEDIA-SEQUENCE:${segments[0]?.sequence ?? window.nextSequence}`,
     `#EXT-X-DISCONTINUITY-SEQUENCE:${discontinuitySequence}`,
   ];
+  const startValue = start ?? window.start;
+  if (startValue) lines.push(`#EXT-X-START:${startValue}`);
   let previousMap;
   for (const segment of segments) {
     if (segment.discontinuity) lines.push('#EXT-X-DISCONTINUITY');

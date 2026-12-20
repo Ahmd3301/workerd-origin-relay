@@ -21,6 +21,10 @@ export class PlaylistSession {
     this.masterPublishedAt = null;
     this.masterAttemptedAt = null;
     this.masterError = null;
+    this.buffered = new Map();
+    this.timelineOrigin = null;
+    this.timelineAnchorMs = null;
+    this.timelineDuration = null;
   }
 
   discover(text, url) {
@@ -37,19 +41,135 @@ export class PlaylistSession {
     return urls;
   }
 
-  async updateTrack(source, text) {
-    const track = this.tracks.get(source);
-    if (!track) throw new Error('Unknown track');
-    const media = parseMedia(text, source);
+  publisherFor(track, media) {
     if (!track.publisher) {
       const capacity = this.capacity ?? Math.max(3, media.segments.length);
       track.publisher = new TrackPublisher({ capacity, playlistKey: track.key, storage: this.storage, now: this.now });
     }
-    const changed = await track.publisher.update(media);
-    await track.publisher.collect();
-    if (changed) track.ready = true;
+    return track.publisher;
+  }
+
+  // Coordinated, atomic update of every rendition in one cycle.
+  //
+  // The origin synchronizes audio and video with PTS inside the segments
+  // (and, on some origins, a start timestamp embedded in each segment
+  // name), but its per-rendition windows are not aligned: the audio
+  // window may start and end one segment later than the video window.
+  // Publishing each track as soon as its own poll returned, trimmed to
+  // its own last segments and renumbered from its own arrival, therefore
+  // produced windows offset by up to a whole segment (3.84s), which
+  // players without PROGRAM-DATE-TIME render as audible desync.
+  //
+  // Instead, all renditions are polled in one cycle, their windows are
+  // cut to one common time interval, synchronized segments share one
+  // sequence number from a common timeline, EXT-X-START and the
+  // DISCONTINUITY-SEQUENCE relationship are preserved from the origin,
+  // a consistent PROGRAM-DATE-TIME is generated from each segment's
+  // true start time when the origin provides none, and only then are
+  // all playlists published together.
+  async updateAll(entries) {
+    const parsed = [];
+    for (const [source, text] of entries) {
+      const track = this.tracks.get(source);
+      if (!track) throw new Error('Unknown track');
+      const media = parseMedia(text, source);
+      if (!media.segments.length) continue;
+      parsed.push({ track, media });
+    }
+    if (!parsed.length) return false;
+    for (const { track, media } of parsed) this.publisherFor(track, media);
+    const capacity = Math.min(...parsed.map(({ track }) => track.publisher.window.capacity));
+    const durations = parsed.flatMap(({ media }) => media.segments.map(s => s.duration))
+      .sort((a, b) => a - b);
+    const refDuration = durations[Math.floor(durations.length / 2)] || 1;
+    const timed = parsed.every(({ media }) =>
+      media.segments.at(-1).startTime !== null && media.segments[0].startTime !== null);
+
+    let selections;
+    if (timed) {
+      const commonEnd = Math.min(...parsed.map(({ media }) =>
+        media.segments.at(-1).startTime + media.segments.at(-1).duration));
+      const commonStart = commonEnd - capacity * refDuration;
+      // A source restart moves segment times backwards; re-anchor the
+      // shared timeline instead of emitting negative sequences.
+      if (this.timelineOrigin !== null && commonEnd < this.timelineOrigin) {
+        this.timelineOrigin = null;
+        this.timelineAnchorMs = null;
+      }
+      // Half a segment of tolerance keeps a rendition whose segments
+      // start a few tens of milliseconds after the video (the true PTS
+      // skew) at the same segment count, while still excluding a
+      // rendition that is a whole segment ahead.
+      const tolerance = refDuration / 2;
+      selections = parsed.map(({ media }) => media.segments.filter(segment =>
+        segment.startTime >= commonStart - tolerance &&
+        segment.startTime + segment.duration <= commonEnd + tolerance));
+      if (selections.some(selected => !selected.length)) return false;
+      if (this.timelineOrigin === null) {
+        this.timelineOrigin = Math.min(...selections.map(selected => selected[0].startTime));
+        this.timelineDuration = refDuration;
+        this.timelineAnchorMs = this.now() - (commonEnd - this.timelineOrigin) * 1000;
+      }
+      selections = selections.map(selected => selected.map(segment => ({
+        ...segment,
+        sequence: Math.round((segment.startTime - this.timelineOrigin) / this.timelineDuration),
+        programDateTime: segment.programDateTime ??
+          new Date(this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000).toISOString(),
+      })));
+    } else {
+      // No segment timestamps anywhere: the origin media sequences are
+      // the shared timeline. Preserve them instead of renumbering each
+      // track from its own arrival, and cut every window to the same
+      // sequence range.
+      const commonEnd = Math.min(...parsed.map(({ media }) => media.segments.at(-1).sequence));
+      const commonStart = commonEnd - capacity + 1;
+      selections = parsed.map(({ media }) => media.segments.filter(segment =>
+        segment.sequence >= commonStart && segment.sequence <= commonEnd));
+      if (selections.some(selected => !selected.length)) return false;
+      if (this.timelineOrigin === null) {
+        this.timelineOrigin = commonStart;
+        this.timelineDuration = refDuration;
+        this.timelineAnchorMs = this.now() - capacity * refDuration * 1000;
+      }
+      selections = selections.map(selected => selected.map(segment => ({
+        ...segment,
+        programDateTime: segment.programDateTime ??
+          new Date(this.timelineAnchorMs +
+            (segment.sequence - this.timelineOrigin) * this.timelineDuration * 1000).toISOString(),
+      })));
+    }
+
+    const prepared = await Promise.all(parsed.map(({ track, media }, index) => {
+      const selected = selections[index];
+      const firstIndex = media.segments.findIndex(s => s.uri === selected[0].uri);
+      const discontinuitySequence = media.discontinuitySequence +
+        media.segments.slice(0, Math.max(0, firstIndex)).filter(s => s.discontinuity).length;
+      return track.publisher.prepare(media, selected,
+        { discontinuitySequence, start: media.start });
+    }));
+    const changed = prepared.some(item => item.changed);
+    if (changed) {
+      await Promise.all(prepared.map((item, index) =>
+        parsed[index].track.publisher.storage.publish(parsed[index].track.key, item.body)));
+      prepared.forEach((item, index) => parsed[index].track.publisher.commit(item));
+      for (const { track } of parsed) track.ready = true;
+    }
+    for (const { track } of parsed) await track.publisher.collect();
     await this.publishMasterIfDue();
     return changed;
+  }
+
+  async updateTrack(source, text) {
+    const track = this.tracks.get(source);
+    if (!track) throw new Error('Unknown track');
+    if (this.tracks.size === 1) return this.updateAll([[source, text]]);
+    // Buffer until every rendition has reported, then publish one
+    // aligned cycle; a single track never advances on its own.
+    this.buffered.set(source, text);
+    if (this.buffered.size < this.tracks.size) return false;
+    const entries = [...this.buffered.entries()];
+    this.buffered.clear();
+    return this.updateAll(entries);
   }
 
   // The master content never changes during a session, but the stored

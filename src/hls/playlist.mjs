@@ -34,9 +34,35 @@ export function parseMaster(text, baseUrl) {
   return { variants, renditions };
 }
 
+// Some origins carry no EXT-X-PROGRAM-DATE-TIME and instead embed the
+// segment start time in the segment name (for example a Windows FILETIME
+// in 100ns units, increasing by exactly one segment duration per segment,
+// with audio offset from video by the true sub-segment skew). Recovering
+// that timestamp gives every rendition a common timeline to align on.
+export function segmentStartTime(uri, programDateTime) {
+  if (programDateTime) {
+    const parsed = Date.parse(programDateTime);
+    if (Number.isFinite(parsed)) return parsed / 1000;
+  }
+  const name = new URL(uri).pathname.split('/').at(-1) ?? '';
+  const runs = name.match(/\d{10,}/g);
+  if (!runs) return null;
+  const digits = runs.sort((a, b) => b.length - a.length)[0];
+  const value = Number(digits);
+  if (!Number.isFinite(value)) return null;
+  // Scale by magnitude: 10 digits = seconds, 13 = ms, 16 = us,
+  // 17-18 = 100ns (FILETIME), 19 = ns.
+  const scale = digits.length <= 11 ? 1
+    : digits.length <= 14 ? 1e3
+    : digits.length <= 16 ? 1e6
+    : digits.length <= 18 ? 1e7
+    : 1e9;
+  return value / scale;
+}
+
 export function parseMedia(text, baseUrl) {
   const lines = linesOf(text);
-  let sequence = 0, discontinuitySequence = 0, targetDuration = 0;
+  let sequence = 0, discontinuitySequence = 0, targetDuration = 0, start = null;
   let duration = null, discontinuity = false, map = null, programDateTime = null, ended = false;
   const segments = [];
   for (const line of lines.slice(1)) {
@@ -46,6 +72,7 @@ export function parseMedia(text, baseUrl) {
     else if (line.startsWith('#EXTINF:')) duration = Number(line.slice(8).split(',')[0]);
     else if (line === '#EXT-X-DISCONTINUITY') discontinuity = true;
     else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) programDateTime = line.slice(25);
+    else if (line.startsWith('#EXT-X-START:')) start = line.slice(13);
     else if (line.startsWith('#EXT-X-MAP:')) {
       const attrs = parseAttributes(line.slice(11));
       if (!attrs.URI || attrs.BYTERANGE) throw new Error('Unsupported initialization map');
@@ -57,8 +84,10 @@ export function parseMedia(text, baseUrl) {
     } else if (line === '#EXT-X-ENDLIST') ended = true;
     else if (!line.startsWith('#')) {
       if (!Number.isFinite(duration) || duration <= 0) throw new Error('Invalid segment duration');
-      segments.push({ sequence: sequence + segments.length, duration, uri: new URL(line, baseUrl).href,
-        discontinuity, map, programDateTime });
+      const uri = new URL(line, baseUrl).href;
+      segments.push({ sequence: sequence + segments.length, duration, uri,
+        discontinuity, map, programDateTime,
+        startTime: segmentStartTime(uri, programDateTime) });
       duration = null;
       discontinuity = false;
       programDateTime = null;
@@ -67,5 +96,5 @@ export function parseMedia(text, baseUrl) {
   if (!Number.isSafeInteger(sequence) || sequence < 0 || !Number.isSafeInteger(discontinuitySequence) || discontinuitySequence < 0 || !Number.isFinite(targetDuration) || targetDuration <= 0) {
     throw new Error('Invalid media playlist metadata');
   }
-  return { segments, targetDuration, discontinuitySequence, ended };
+  return { segments, targetDuration, discontinuitySequence, ended, start };
 }
