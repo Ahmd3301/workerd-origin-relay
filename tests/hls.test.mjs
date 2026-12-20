@@ -97,6 +97,63 @@ test('master is published only when all discovered tracks are ready', async () =
   assert.match(objects.get('session/master.m3u8'), /https:\/\/cdn.test\/session\/track-1.m3u8/);
 });
 
+test('master is republished periodically so external deletion self-heals', async () => {
+  const objects = new Map();
+  let masterPublishes = 0;
+  let failMaster = false;
+  let clock = 0;
+  const storage = {
+    publicUrl(key) { return 'https://cdn.test/' + key; },
+    async copy(uri, key) { return this.publicUrl(key); },
+    async publish(key, body) {
+      if (key.endsWith('/master.m3u8')) {
+        masterPublishes++;
+        if (failMaster) throw new Error('upload failed');
+      }
+      objects.set(key, body);
+    },
+    async remove(key) { objects.delete(key); },
+  };
+  const session = new PlaylistSession({ baseKey: 'session', capacity: 8, storage, now: () => clock });
+  const tracks = session.discover('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8',
+    'https://example.test/master.m3u8');
+  const body = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:3.84,\nsegment.ts';
+  await session.updateTrack(tracks[0], body);
+  assert.equal(session.masterPublished, true);
+  assert.ok(objects.has('session/master.m3u8'));
+  assert.equal(masterPublishes, 1);
+
+  // Simulate the master object being deleted outside the engine while the
+  // track keeps polling. Before the republish interval it stays missing
+  // and no extra writes happen.
+  objects.delete('session/master.m3u8');
+  clock += 30000;
+  await session.updateTrack(tracks[0], body);
+  assert.equal(objects.has('session/master.m3u8'), false);
+  assert.equal(masterPublishes, 1);
+
+  // The first poll after the interval republishes it, even though the
+  // track playlist itself did not change.
+  clock += 30000;
+  await session.updateTrack(tracks[0], body);
+  assert.match(objects.get('session/master.m3u8'), /https:\/\/cdn\.test\/session\/track-0\.m3u8/);
+  assert.equal(masterPublishes, 2);
+
+  // A failed republication does not break track polling, and the next
+  // interval retries and restores the master.
+  objects.delete('session/master.m3u8');
+  failMaster = true;
+  clock += 60000;
+  await session.updateTrack(tracks[0], body);
+  assert.equal(objects.has('session/master.m3u8'), false);
+  assert.match(String(session.masterError), /upload failed/);
+  failMaster = false;
+  clock += 60000;
+  await session.updateTrack(tracks[0], body);
+  assert.ok(objects.has('session/master.m3u8'));
+  assert.equal(session.masterError, null);
+});
+
 test('source gaps mark a discontinuity', async () => {
   let playlist;
   const storage = {
