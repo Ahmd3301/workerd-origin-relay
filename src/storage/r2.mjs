@@ -29,7 +29,15 @@ export class R2Storage {
     await this.client.send(new PutObjectCommand({
       Bucket: this.bucket, Key: key, Body: text,
       ContentType: 'application/vnd.apple.mpegurl',
-      CacheControl: master ? 'public, max-age=10800' : 'public, max-age=0, s-maxage=3, must-revalidate',
+      // Media playlists are rewritten every few seconds as the live window
+      // advances, so they must never be stored by a shared cache: a cached
+      // copy freezes MEDIA-SEQUENCE for the player while the segments it
+      // references are deleted from storage. The master is immutable for
+      // the life of a session and may be cached. Note that a CDN cache rule
+      // with an edge-TTL override ignores these headers entirely; the rule
+      // for the public host must bypass or respect origin for *.m3u8
+      // (see docs/hls.md).
+      CacheControl: master ? 'public, max-age=10800' : 'no-store',
     }));
   }
 

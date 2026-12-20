@@ -46,9 +46,28 @@ Cross-track timing and real-player compatibility require validation against
 the actual source. The initial window length is a heuristic and can be
 overridden.
 
-R2 cache headers are requested by the adapter. CDN behavior depends on the
-custom domain and account settings. Live R2 publication still requires validation against the actual source and
-bucket; the relay contract itself is covered by tests.
+R2 cache headers are requested by the adapter: segments and the session
+master are cacheable, media playlists are published with
+`Cache-Control: no-store` because they are rewritten every few seconds as
+the live window advances. The CDN in front of the public host must honour
+that. A cache rule that caches everything on the host with an edge-TTL
+override (for example a rule created to cache segments) also caches the
+media playlists and ignores the origin headers, which freezes
+`MEDIA-SEQUENCE` at whatever copy was cached first while the engine keeps
+advancing in R2; the segments referenced by the frozen playlist are then
+deleted after their retention period and the player fails with an I/O
+error. The public host therefore needs a rule placed before any
+cache-everything segment rule that bypasses the cache (or respects the
+origin TTL) for playlists, for example:
+
+```text
+(http.host eq "cdn.example.test" and ends_with(http.request.uri.path, ".m3u8"))
+-> Bypass cache
+```
+
+Segments keep the long edge TTL. Live R2 publication still requires
+validation against the actual source and bucket; the relay contract itself
+is covered by tests.
 
 ## R2 session runner
 

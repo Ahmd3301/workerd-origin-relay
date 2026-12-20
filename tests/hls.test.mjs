@@ -154,3 +154,44 @@ test('four independent sessions can publish and stop', async () => {
   })));
   for (let i = 0; i < 4; i++) assert.ok(objects.has('session-' + i + '/master.m3u8'));
 });
+
+test('advancing live source advances MEDIA-SEQUENCE, adds new and evicts old segments', async () => {
+  const published = [];
+  const removed = [];
+  let clock = 0;
+  const storage = {
+    async copy(uri, key) { return 'https://cdn.test/' + key; },
+    async publish(key, body) { published.push(body); },
+    async remove(key) { removed.push(key); },
+  };
+  const track = new TrackPublisher({ capacity: 3, playlistKey: 'session/track-0.m3u8', storage, now: () => clock });
+  // Source window of five segments advancing by one segment per poll,
+  // like a live origin: first poll starts at the latest segment (104),
+  // then 105, 106, ... arrive one at a time.
+  for (let first = 100; first <= 105; first++) {
+    assert.equal(await track.update(media(first, 5)), true);
+    clock += 4000;
+    await track.collect();
+  }
+  const sequences = published.map(body => Number(body.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/)[1]));
+  assert.deepEqual(sequences, [0, 0, 0, 1, 2, 3]);
+  const latest = published.at(-1);
+  // Newest source segments are present, evicted ones are gone.
+  assert.match(latest, /s107\.ts/);
+  assert.match(latest, /s108\.ts/);
+  assert.match(latest, /s109\.ts/);
+  assert.doesNotMatch(latest, /s104\.ts|s105\.ts|s106\.ts/);
+  assert.equal(track.window.segments.length, 3);
+  assert.equal(track.lastSource.sequence, 109);
+  // Evicted segment objects are deleted once their retention passes.
+  clock += 60000;
+  await track.collect();
+  assert.deepEqual(removed.sort(), [
+    'session/track-0/g0/s104.ts',
+    'session/track-0/g0/s105.ts',
+    'session/track-0/g0/s106.ts',
+  ]);
+  // Re-polling an unchanged source playlist publishes nothing new.
+  assert.equal(await track.update(media(105, 5)), false);
+  assert.equal(published.length, 6);
+});
