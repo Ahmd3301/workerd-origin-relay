@@ -1,6 +1,6 @@
 import { parseMaster, parseMedia } from '../hls/playlist.mjs';
 import { renderMaster } from '../hls/window.mjs';
-import { TrackPublisher } from './track.mjs';
+import { TrackPublisher, createLimiter } from './track.mjs';
 
 
 // EXT-X-START is copied from the origin, whose window is longer than
@@ -72,6 +72,8 @@ export class PlaylistSession {
     this.timelineOrigin = null;
     this.timelineAnchorMs = null;
     this.timelineDuration = null;
+    this.copyLimiter = createLimiter(8);
+    this.collecting = null;
   }
 
   discover(text, url) {
@@ -91,7 +93,7 @@ export class PlaylistSession {
   publisherFor(track, media) {
     if (!track.publisher) {
       const capacity = this.capacity ?? Math.max(3, media.segments.length);
-      track.publisher = new TrackPublisher({ capacity, playlistKey: track.key, storage: this.storage, now: this.now });
+      track.publisher = new TrackPublisher({ capacity, playlistKey: track.key, storage: this.storage, now: this.now, limiter: this.copyLimiter });
     }
     return track.publisher;
   }
@@ -316,8 +318,14 @@ export class PlaylistSession {
       prepared.forEach((item, index) => parsed[index].track.publisher.commit(item));
       for (const { track } of parsed) track.ready = true;
     }
-    for (const { track } of parsed) await track.publisher.collect();
-    await this.publishMasterIfDue();
+    // Cleanup and master republication run in the background: neither
+    // affects the playlists just published, and awaiting them added
+    // their latency to every publish period. Deletion still happens
+    // every cycle (collect() below chains onto the same promise, and
+    // the poll loop awaits it once at shutdown).
+    this.collectInBackground();
+    if (this.masterPublished) this.publishMasterIfDue().catch(() => {});
+    else await this.publishMasterIfDue();
     return changed;
   }
 
@@ -371,7 +379,17 @@ export class PlaylistSession {
     await this.masterPublication;
   }
 
+  collectInBackground() {
+    if (!this.collecting) {
+      this.collecting = Promise.all([...this.tracks.values()]
+        .map(track => track.publisher?.collect()))
+        .catch(() => {})
+        .finally(() => { this.collecting = null; });
+    }
+    return this.collecting;
+  }
+
   async collect() {
-    for (const track of this.tracks.values()) await track.publisher?.collect();
+    await this.collectInBackground();
   }
 }

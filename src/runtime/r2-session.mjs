@@ -5,8 +5,8 @@ import { R2Storage } from '../storage/r2.mjs';
 import { PlaylistSession } from '../relay/session.mjs';
 import { pollSession } from '../relay/poll.mjs';
 
-async function readResponse(url, signal, headers, fetchImpl = fetch) {
-  const response = await fetchImpl(url, { headers, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000) });
+async function readResponse(url, signal, headers, fetchImpl = fetch, timeoutMs = 15000) {
+  const response = await fetchImpl(url, { headers, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error(`Source returned HTTP ${response.status}`);
   return response;
 }
@@ -53,7 +53,11 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, s
     run(source, options = {}) {
       return pollSession({
         session, source, signal,
-        readPlaylist: async url => (await readResponse(url, signal, headers, fetchImpl)).text(),
+        // Playlists are tiny and on the publish critical path: 5s, not the
+        // 15s a multi-megabyte segment gets. The poll loop additionally
+        // stops waiting for a late track after 2.5s and reuses its last
+        // playlist, so one slow rendition cannot freeze the others.
+        readPlaylist: async url => (await readResponse(url, signal, headers, fetchImpl, 5000)).text(),
         ...options,
       });
     },
