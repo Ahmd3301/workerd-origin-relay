@@ -74,6 +74,8 @@ export class PlaylistSession {
     this.timelineDuration = null;
     this.copyLimiter = createLimiter(8);
     this.collecting = null;
+    this.closed = false;
+    this.cleaning = null;
   }
 
   discover(text, url) {
@@ -117,6 +119,7 @@ export class PlaylistSession {
   // true start time when the origin provides none, and only then are
   // all playlists published together.
   async updateAll(entries) {
+    if (this.closed) return false;
     const parsed = [];
     for (const [source, text] of entries) {
       const track = this.tracks.get(source);
@@ -351,6 +354,7 @@ export class PlaylistSession {
   // Republishing it periodically from the poll path makes the session
   // self-healing: a deleted master reappears within one interval.
   async publishMasterIfDue() {
+    if (this.closed) return;
     if (![...this.tracks.values()].every(t => t.ready)) return;
     const now = this.now();
     const lastAttempt = Math.max(this.masterPublishedAt ?? -Infinity,
@@ -391,5 +395,108 @@ export class PlaylistSession {
 
   async collect() {
     await this.collectInBackground();
+  }
+
+  // Every object key this session knows it wrote: the master, the track
+  // playlists, the segments still in each window, segments already
+  // scheduled for retention deletion, and every segment copy it made.
+  // Initialization-map objects are known only by public URL, and a copy
+  // whose publish then failed may be unknown entirely, so this list is
+  // the fallback for storage adapters without a prefix sweep; the R2
+  // runtime always sweeps (see cleanup below).
+  knownObjectKeys() {
+    const keys = new Set([`${this.baseKey}/master.m3u8`]);
+    for (const track of this.tracks.values()) {
+      keys.add(track.key);
+      const publisher = track.publisher;
+      if (!publisher) continue;
+      for (const segment of publisher.window.segments) {
+        if (segment.objectKey) keys.add(segment.objectKey);
+      }
+      for (const pending of publisher.pendingDeletes) keys.add(pending.key);
+      for (const copied of publisher.copied.values()) {
+        if (copied.objectKey) keys.add(copied.objectKey);
+      }
+    }
+    return [...keys];
+  }
+
+  // Remove everything this session published, for when the channel is
+  // stopped or the process shuts down. Retention collect() only deletes
+  // segments that left the window after their retention expired, so
+  // without this the master, track playlists, initialization maps and
+  // not-yet-expired segments stayed in R2 forever.
+  //
+  // With sweep:true the storage adapter lists and deletes the whole
+  // `${baseKey}/` prefix, which also catches objects this session no
+  // longer tracks. That is only safe because the R2 runtime gives every
+  // session a unique random baseKey (hls-test/<uuid>), so the prefix is
+  // owned by this session alone and no other channel shares it; callers
+  // with a shared baseKey must leave sweep off and get the known-keys
+  // deletion instead. Either way only this session's own objects are
+  // touched.
+  //
+  // Cleanup never throws and never hangs its caller: deletions are
+  // retried up to `attempts` times and the whole operation is bounded
+  // by timeoutMs, after which it reports timedOut and any deletion
+  // still in flight continues in the background. It is idempotent:
+  // repeat calls return the same result. The session is closed first,
+  // so no later poll cycle or master republication can recreate an
+  // object after the sweep. Callers should still stop polling and let
+  // the poll loop exit before calling this, so an in-flight segment
+  // copy cannot land after the sweep.
+  cleanup({ sweep = false, timeoutMs = 8000, attempts = 2, retryDelayMs = 250 } = {}) {
+    if (!this.cleaning) {
+      this.closed = true;
+      const bound = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 8000;
+      const tries = Number.isSafeInteger(attempts) && attempts > 0 ? attempts : 2;
+      const work = this.deletePublishedObjects({ sweep, attempts: tries, retryDelayMs });
+      let timer;
+      const deadline = new Promise(resolve => {
+        timer = setTimeout(() => resolve({ deleted: 0, failed: null, timedOut: true }), bound);
+        timer.unref?.();
+      });
+      this.cleaning = Promise.race([work, deadline])
+        .finally(() => clearTimeout(timer));
+    }
+    return this.cleaning;
+  }
+
+  async deletePublishedObjects({ sweep, attempts, retryDelayMs }) {
+    // Let background retention deletes and a master republication settle
+    // first, so nothing writes or deletes underneath the sweep. Their
+    // failures are already handled where they started.
+    await Promise.allSettled([this.collecting, this.masterPublication].filter(Boolean));
+    let deleted = 0;
+    let lastError = null;
+    if (sweep && typeof this.storage.removePrefix === 'function') {
+      for (let attempt = 1; attempt <= attempts; attempt++) {
+        try {
+          deleted += await this.storage.removePrefix(`${this.baseKey}/`);
+          return { deleted, failed: 0, timedOut: false };
+        } catch (error) {
+          lastError = error;
+          if (attempt < attempts) await new Promise(r => setTimeout(r, retryDelayMs));
+        }
+      }
+      // A failed sweep may have deleted some objects before failing;
+      // how many remain is unknown without another listing.
+      return { deleted, failed: null, timedOut: false, error: lastError?.message };
+    }
+    let remaining = this.knownObjectKeys();
+    for (let attempt = 1; attempt <= attempts && remaining.length; attempt++) {
+      const results = await Promise.allSettled(remaining.map(key => this.storage.remove(key)));
+      const failed = [];
+      results.forEach((result, i) => {
+        if (result.status === 'fulfilled') deleted++;
+        else { failed.push(remaining[i]); lastError = result.reason; }
+      });
+      remaining = failed;
+      if (remaining.length && attempt < attempts) {
+        await new Promise(r => setTimeout(r, retryDelayMs));
+      }
+    }
+    return { deleted, failed: remaining.length, timedOut: false,
+      ...(remaining.length ? { error: lastError?.message } : {}) };
   }
 }
