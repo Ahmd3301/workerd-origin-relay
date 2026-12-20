@@ -2,6 +2,21 @@ import { parseMaster, parseMedia } from '../hls/playlist.mjs';
 import { renderMaster } from '../hls/window.mjs';
 import { TrackPublisher } from './track.mjs';
 
+
+// EXT-X-START is copied from the origin, whose window is longer than
+// the published one; an offset pointing before the published window
+// start (origin -25s against a 7x3.84s window) leaves renditions that
+// cannot cover the start point. Clamp it inside the published window.
+function clampStart(start, capacity, refDuration) {
+  if (!start) return start;
+  const match = start.match(/TIME-OFFSET=(-?[0-9.]+)/);
+  if (!match) return start;
+  const limit = -(capacity * refDuration - refDuration);
+  const offset = Number(match[1]);
+  if (!Number.isFinite(offset) || offset >= limit) return start;
+  return start.replace(/TIME-OFFSET=-?[0-9.]+/, `TIME-OFFSET=${limit.toFixed(3)}`);
+}
+
 // A session operates on playlist text and an injected storage adapter.
 // Network transport and scheduling are deliberately supplied by its caller.
 export class PlaylistSession {
@@ -82,45 +97,32 @@ export class PlaylistSession {
     const durations = parsed.flatMap(({ media }) => media.segments.map(s => s.duration))
       .sort((a, b) => a - b);
     const refDuration = durations[Math.floor(durations.length / 2)] || 1;
-    const timed = parsed.every(({ media }) =>
-      media.segments.at(-1).startTime !== null && media.segments[0].startTime !== null);
-
+    // Per-track segment start times. A rendition whose segment names
+    // carry no timestamp (subtitles on this origin) must not drag every
+    // track down to sequence-number alignment: origin media sequences
+    // are offset between renditions (audio ran 12 numbers from video),
+    // so cutting all windows to one sequence range left audio with
+    // 1-2 segments against 7 video segments and broke sync despite a
+    // shared PROGRAM-DATE-TIME grid. Timed tracks align on their true
+    // start times; untimed tracks are anchored at the common live edge.
+    const trackTimes = parsed.map(({ media }) => {
+      if (media.segments.every(segment => segment.startTime !== null)) {
+        return media.segments.map(segment => segment.startTime);
+      }
+      const known = media.segments.filter(segment => segment.startTime !== null);
+      if (!known.length) return null;
+      const offsets = known.map(segment => segment.startTime - segment.sequence * refDuration)
+        .sort((a, b) => a - b);
+      const offset = offsets[Math.floor(offsets.length / 2)];
+      return media.segments.map(segment => segment.startTime ??
+        offset + segment.sequence * refDuration);
+    });
+    const referenceIndex = trackTimes.findIndex(times => times !== null);
     let selections;
-    if (timed) {
-      const commonEnd = Math.min(...parsed.map(({ media }) =>
-        media.segments.at(-1).startTime + media.segments.at(-1).duration));
-      const commonStart = commonEnd - capacity * refDuration;
-      // A source restart moves segment times backwards; re-anchor the
-      // shared timeline instead of emitting negative sequences.
-      if (this.timelineOrigin !== null && commonEnd < this.timelineOrigin) {
-        this.timelineOrigin = null;
-        this.timelineAnchorMs = null;
-      }
-      // Half a segment of tolerance keeps a rendition whose segments
-      // start a few tens of milliseconds after the video (the true PTS
-      // skew) at the same segment count, while still excluding a
-      // rendition that is a whole segment ahead.
-      const tolerance = refDuration / 2;
-      selections = parsed.map(({ media }) => media.segments.filter(segment =>
-        segment.startTime >= commonStart - tolerance &&
-        segment.startTime + segment.duration <= commonEnd + tolerance));
-      if (selections.some(selected => !selected.length)) return false;
-      if (this.timelineOrigin === null) {
-        this.timelineOrigin = Math.min(...selections.map(selected => selected[0].startTime));
-        this.timelineDuration = refDuration;
-        this.timelineAnchorMs = this.now() - (commonEnd - this.timelineOrigin) * 1000;
-      }
-      selections = selections.map(selected => selected.map(segment => ({
-        ...segment,
-        sequence: Math.round((segment.startTime - this.timelineOrigin) / this.timelineDuration),
-        programDateTime: segment.programDateTime ??
-          new Date(this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000).toISOString(),
-      })));
-    } else {
-      // No segment timestamps anywhere: the origin media sequences are
-      // the shared timeline. Preserve them instead of renumbering each
-      // track from its own arrival, and cut every window to the same
-      // sequence range.
+    if (referenceIndex === -1) {
+      // No timestamps anywhere: origin media sequences are the shared
+      // timeline. Preserve them instead of renumbering each track from
+      // its own arrival, and cut every window to the same range.
       const commonEnd = Math.min(...parsed.map(({ media }) => media.segments.at(-1).sequence));
       const commonStart = commonEnd - capacity + 1;
       selections = parsed.map(({ media }) => media.segments.filter(segment =>
@@ -137,6 +139,79 @@ export class PlaylistSession {
           new Date(this.timelineAnchorMs +
             (segment.sequence - this.timelineOrigin) * this.timelineDuration * 1000).toISOString(),
       })));
+    } else {
+      const refTimes = trackTimes[referenceIndex];
+      const refMedia = parsed[referenceIndex].media;
+      const refEnd = refTimes.at(-1) + refMedia.segments.at(-1).duration;
+      // A timed track whose window barely overlaps the reference window
+      // is on a different timestamp base (its PTS/name clock is offset
+      // from the video clock); trusting it would cut that rendition to
+      // the small overlap. Re-anchor such a track at the reference live
+      // edge, preserving its internal spacing and sub-segment phase.
+      const alignedTimes = trackTimes.map((times, index) => {
+        if (times === null || index === referenceIndex) return times;
+        const media = parsed[index].media;
+        const end = times.at(-1) + media.segments.at(-1).duration;
+        const overlap = Math.min(end, refEnd) - Math.max(times[0], refTimes[0]);
+        if (overlap >= capacity * refDuration) return times;
+        const shift = refEnd - end;
+        return times.map(time => time + shift);
+      });
+      const timedEnds = alignedTimes
+        .map((times, index) => times === null ? null
+          : times.at(-1) + parsed[index].media.segments.at(-1).duration)
+        .filter(end => end !== null);
+      const commonEnd = Math.min(...timedEnds);
+      const commonStart = commonEnd - capacity * refDuration;
+      if (this.timelineOrigin !== null && commonEnd < this.timelineOrigin) {
+        this.timelineOrigin = null;
+        this.timelineAnchorMs = null;
+      }
+      // Half a segment of tolerance keeps a rendition whose segments
+      // start a few tens of milliseconds after the video (the true PTS
+      // skew) at the same segment count, while still excluding a
+      // rendition that is a whole segment ahead.
+      const tolerance = refDuration / 2;
+      selections = parsed.map(({ media }, index) => {
+        let times = alignedTimes[index];
+        if (times === null) {
+          // Anchor untimed segments backwards from the common live edge
+          // so this rendition publishes the same count and period.
+          times = new Array(media.segments.length);
+          let cursor = commonEnd;
+          for (let i = media.segments.length - 1; i >= 0; i--) {
+            cursor -= media.segments[i].duration;
+            times[i] = cursor;
+          }
+        }
+        return media.segments
+          .map((segment, i) => ({ ...segment, startTime: times[i] }))
+          .filter(segment =>
+            segment.startTime >= commonStart - tolerance &&
+            segment.startTime + segment.duration <= commonEnd + tolerance);
+      });
+      if (selections.some(selected => !selected.length)) return false;
+      // Every rendition with the reference segment duration publishes
+      // the same count over the same period; trim any excess from the
+      // start rather than letting one window run longer than another.
+      const counts = selections
+        .filter(selected => Math.abs(selected[0].duration - refDuration) < refDuration / 2)
+        .map(selected => selected.length);
+      const commonCount = Math.min(...counts);
+      selections = selections.map(selected =>
+        Math.abs(selected[0].duration - refDuration) < refDuration / 2
+          ? selected.slice(-commonCount) : selected);
+      if (this.timelineOrigin === null) {
+        this.timelineOrigin = Math.min(...selections.map(selected => selected[0].startTime));
+        this.timelineDuration = refDuration;
+        this.timelineAnchorMs = this.now() - (commonEnd - this.timelineOrigin) * 1000;
+      }
+      selections = selections.map(selected => selected.map(segment => ({
+        ...segment,
+        sequence: Math.round((segment.startTime - this.timelineOrigin) / this.timelineDuration),
+        programDateTime: segment.programDateTime ??
+          new Date(this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000).toISOString(),
+      })));
     }
 
     const prepared = await Promise.all(parsed.map(({ track, media }, index) => {
@@ -145,7 +220,7 @@ export class PlaylistSession {
       const discontinuitySequence = media.discontinuitySequence +
         media.segments.slice(0, Math.max(0, firstIndex)).filter(s => s.discontinuity).length;
       return track.publisher.prepare(media, selected,
-        { discontinuitySequence, start: media.start });
+        { discontinuitySequence, start: clampStart(media.start, capacity, refDuration) });
     }));
     const changed = prepared.some(item => item.changed);
     if (changed) {
