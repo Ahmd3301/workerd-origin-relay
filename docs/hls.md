@@ -13,7 +13,10 @@ Without R2 secrets the engine is disabled and the relay is unaffected.
 - `src/hls/playlist.mjs` parses master and media playlists.
 - `src/hls/window.mjs` renders playlists and maintains segment windows.
 - `src/relay/track.mjs` publishes a track after its media objects are copied.
-- `src/relay/session.mjs` coordinates tracks and publishes the master when all are ready.
+- `src/relay/session.mjs` coordinates tracks, publishes the master when all
+  are ready and republishes it periodically (every 60 seconds by default)
+  so an externally deleted master object self-heals within one interval
+  instead of staying at 404 while the track playlists keep advancing.
 - `src/relay/poll.mjs` polls tracks using a caller-supplied playlist reader.
 - `src/storage/r2.mjs` implements object operations using a caller-supplied client and source reader.
 
