@@ -19,9 +19,17 @@ export class R2Storage {
     await this.client.send(new PutObjectCommand({
       Bucket: this.bucket, Key: key, Body: body, ContentLength: length,
       ContentType: contentType || 'application/octet-stream',
-      CacheControl: 'public, max-age=10800',
+      // Segments are immutable and uniquely named, but they are
+      // deleted from R2 after the retention period (~4.5 minutes of
+      // life). A 3-hour edge TTL outlived the object by far and
+      // masked deletions unpredictably (EXPIRED/404 in the field
+      // report); 600s covers the object's whole life plus margin.
+      CacheControl: 'public, max-age=600',
     }));
-    return this.publicUrl(key);
+    // Byte count lets the engine measure real segment bitrates and
+    // correct the master's BANDWIDTH/CODECS instead of copying the
+    // origin's understated declarations.
+    return { uri: this.publicUrl(key), bytes: length };
   }
 
   async publish(key, text) {
@@ -37,12 +45,34 @@ export class R2Storage {
       // with an edge-TTL override ignores these headers entirely; the rule
       // for the public host must bypass or respect origin for *.m3u8
       // (see docs/hls.md).
-      CacheControl: master ? 'public, max-age=10800' : 'no-store',
+      // The master is no longer immutable: subtitle renditions are
+      // added/withheld as their validity is proven and BANDWIDTH is
+      // corrected from measurements, so a 3-hour TTL would keep
+      // serving the first (possibly subtitle-poisoned) copy. 30s
+      // still absorbs viewer-start bursts.
+      CacheControl: master ? 'public, max-age=30' : 'no-store',
     }));
   }
 
   async remove(key) {
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  }
+
+  // Batched retention delete: one DeleteObjects request (one R2
+  // Class A operation) for up to 1000 keys instead of one
+  // DeleteObject per segment. Per-object errors throw so the caller
+  // requeues the batch for the next collect.
+  async removeMany(keys) {
+    for (let i = 0; i < keys.length; i += 1000) {
+      const batch = keys.slice(i, i + 1000);
+      const result = await this.client.send(new DeleteObjectsCommand({
+        Bucket: this.bucket,
+        Delete: { Objects: batch.map(Key => ({ Key })), Quiet: true },
+      }));
+      if (result?.Errors?.length) {
+        throw new Error(`Batch delete failed for ${result.Errors.length} object(s)`);
+      }
+    }
   }
 
   // Delete every object under one prefix and return how many were

@@ -9,15 +9,17 @@ test('object storage writes media and playlists with distinct cache metadata', a
     client, bucket: 'test-bucket', publicBase: 'https://cdn.test',
     async readSource() { return { body: Buffer.from('abc'), length: 3, contentType: 'video/mp2t' }; },
   });
-  assert.equal(await storage.copy('https://source.test/a.ts', 'session/a.ts'), 'https://cdn.test/session/a.ts');
+  assert.deepEqual(await storage.copy('https://source.test/a.ts', 'session/a.ts'),
+    { uri: 'https://cdn.test/session/a.ts', bytes: 3 });
   await storage.publish('session/track.m3u8', '#EXTM3U');
   await storage.publish('session/master.m3u8', '#EXTM3U');
   await storage.remove('session/a.ts');
   assert.equal(calls[0].input.ContentLength, 3);
+  assert.equal(calls[0].input.CacheControl, 'public, max-age=600');
   // A media playlist is rewritten as the live window advances; any shared
   // cache storing it freezes MEDIA-SEQUENCE for the player.
   assert.equal(calls[1].input.CacheControl, 'no-store');
-  assert.match(calls[2].input.CacheControl, /10800/);
+  assert.equal(calls[2].input.CacheControl, 'public, max-age=30');
   assert.equal(calls[3].input.Key, 'session/a.ts');
 });
 
