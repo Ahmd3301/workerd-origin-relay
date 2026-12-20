@@ -127,15 +127,39 @@ export async function startR2HlsSession({ source, origin, userAgent, referer, ca
   }).catch((error) => {
     if (!controller.signal.aborted) console.error('HLS session failed:', error.message);
     throw error;
-  }).finally(() => runtime.close());
+  });
   // The session runs for the life of the relay; avoid an unhandled
   // rejection taking the relay down with it.
   done.catch(() => {});
+  // Stopping is abort, wait for the poll loop to fully exit (so no
+  // in-flight segment copy can land afterwards), then delete the
+  // session's whole R2 prefix and release the client. Retention
+  // deletes alone left the master, playlists and unexpired segments
+  // behind forever. Bounded by the cleanup deadline and idempotent;
+  // a session that ends on its own (fatal error) cleans up the same
+  // way instead of orphaning its prefix until someone deletes it.
+  let stopping = null;
+  function stop() {
+    if (!stopping) {
+      stopping = (async () => {
+        controller.abort();
+        await done.catch(() => {});
+        const result = await runtime.close();
+        if (result.failed || result.timedOut) {
+          console.error('HLS R2 cleanup incomplete:', JSON.stringify(result));
+        }
+        return result;
+      })();
+    }
+    return stopping;
+  }
+  done.then(() => { if (!controller.signal.aborted) void stop(); },
+    () => { void stop(); });
   return {
     masterUrl: runtime.masterUrl,
     get ready() { return runtime.session.masterPublished; },
     done,
-    stop() { controller.abort(); },
+    stop,
   };
 }
 
@@ -145,6 +169,7 @@ export function createRelayServer({
   originHosts,
   hlsConfigured = false,
   maxHlsSessions = 6,
+  hlsStopTimeoutMs = 10000,
   startHls = startR2HlsSession,
   fetchImpl = fetch,
 } = {}) {
@@ -183,6 +208,23 @@ export function createRelayServer({
     return entry.state === 'starting' && entry.session.ready ? 'ready' : entry.state;
   }
 
+  // Await a session's stop (poll exit + R2 prefix cleanup) without
+  // letting a stuck session hang the request or shutdown: after
+  // hlsStopTimeoutMs the stop continues in the background and the
+  // caller proceeds. Returns true when the stop settled in time.
+  async function stopEntry(entry) {
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => entry.session.stop()).then(() => true, () => true),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(false), hlsStopTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
+
   function hlsView(id, entry) {
     return { id, status: hlsStatus(entry), masterUrl: entry.session.masterUrl, ...(entry.error ? { error: entry.error } : {}) };
   }
@@ -209,8 +251,13 @@ export function createRelayServer({
     if (!existing && hlsSessions.size >= maxHlsSessions) {
       return sendJson(res, 429, { error: 'hls_session_limit', limit: maxHlsSessions });
     }
-    existing?.session.stop();
-    hlsSessions.delete(id);
+    if (existing) {
+      hlsSessions.delete(id);
+      // Wait (bounded) for the old session's R2 cleanup before the
+      // replacement starts, so a replaced channel leaves nothing
+      // behind and the two sessions never overlap.
+      await stopEntry(existing);
+    }
     try {
       const session = await startHls({
         id,
@@ -262,13 +309,20 @@ export function createRelayServer({
         if (req.method === 'DELETE') {
           const id = url.searchParams.get('id');
           if (id) {
-            hlsSessions.get(id)?.session.stop();
+            const entry = hlsSessions.get(id);
             hlsSessions.delete(id);
-            return sendJson(res, 200, { id, status: 'stopped' });
+            // The channel is stopped either way; cleanup:'pending'
+            // only reports that R2 deletion outlived the stop bound
+            // and is finishing in the background.
+            const settled = entry ? await stopEntry(entry) : true;
+            return sendJson(res, 200, { id, status: 'stopped',
+              ...(settled ? {} : { cleanup: 'pending' }) });
           }
-          for (const entry of hlsSessions.values()) entry.session.stop();
+          const entries = [...hlsSessions.values()];
           hlsSessions.clear();
-          return sendJson(res, 200, { status: 'stopped' });
+          const settled = await Promise.all(entries.map(stopEntry));
+          return sendJson(res, 200, { status: 'stopped',
+            ...(settled.every(Boolean) ? {} : { cleanup: 'pending' }) });
         }
       }
       return sendText(res, 404, 'not found');
@@ -278,7 +332,15 @@ export function createRelayServer({
     }
   });
 
-  server.on('close', () => { for (const entry of hlsSessions.values()) entry.session.stop(); });
+  // Stop every HLS session and await their R2 cleanup (each bounded by
+  // hlsStopTimeoutMs, in parallel). Used by process shutdown; the
+  // server 'close' event is the fallback for any other close path.
+  server.stopHlsSessions = async () => {
+    const entries = [...hlsSessions.values()];
+    hlsSessions.clear();
+    await Promise.all(entries.map(stopEntry));
+  };
+  server.on('close', () => { void server.stopHlsSessions(); });
   return server;
 }
 
@@ -299,7 +361,21 @@ async function main() {
   const port = Number(process.env.PORT || 8080);
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   console.log(`Relay listening on 127.0.0.1:${port}; HLS engine ${hlsConfigured ? 'enabled (POST /hls)' : 'disabled (R2 settings missing)'}`);
-  const shutdown = () => server.close(() => process.exit(0));
+  // Best-effort R2 cleanup on shutdown: stop every HLS session and
+  // await its prefix deletion (bounded per session, in parallel, so
+  // about hlsStopTimeoutMs worst case) before exiting. If the platform
+  // hard-kills the process (SIGKILL, runner teardown without SIGTERM)
+  // no code can run and the prefixes remain; a bucket lifecycle rule
+  // expiring hls-test/ is the backstop for that case.
+  let shuttingDown = false;
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const hardExit = setTimeout(() => process.exit(0), 15000);
+    await server.stopHlsSessions().catch(() => {});
+    server.close(() => { clearTimeout(hardExit); process.exit(0); });
+    server.closeAllConnections?.();
+  };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
 }

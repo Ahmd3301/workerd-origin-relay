@@ -1,4 +1,4 @@
-import { PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 
 // The caller supplies the object-store client and the source reader.
 export class R2Storage {
@@ -43,5 +43,51 @@ export class R2Storage {
 
   async remove(key) {
     await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  }
+
+  // Delete every object under one prefix and return how many were
+  // deleted. Used to remove a stopped HLS session completely (master,
+  // track playlists, initialization maps, segments still inside their
+  // retention), which per-segment retention deletes never reach.
+  //
+  // The prefix must name a non-root "directory": the session runtime
+  // passes its unique hls-test/<uuid>/ prefix, and anything broader is
+  // rejected so a caller bug cannot sweep the bucket. Listed keys are
+  // re-checked against the prefix before deletion, pages are deleted as
+  // they are listed (bounded memory, partial progress if a later page
+  // fails), and a batch reporting per-object errors throws so the
+  // caller can retry the sweep; already-deleted objects simply do not
+  // list again.
+  async removePrefix(prefix) {
+    if (typeof prefix !== 'string' || prefix.length < 2 || !prefix.endsWith('/') ||
+        prefix.startsWith('/') || prefix.includes('\\') ||
+        prefix.split('/').includes('..')) {
+      throw new Error('Invalid object prefix');
+    }
+    let deleted = 0;
+    let token;
+    for (let page = 0; page < 100; page++) {
+      const listed = await this.client.send(new ListObjectsV2Command({
+        Bucket: this.bucket, Prefix: prefix, ContinuationToken: token,
+      }));
+      const keys = (listed?.Contents ?? [])
+        .map(object => object.Key)
+        .filter(key => typeof key === 'string' && key.startsWith(prefix));
+      if (keys.length) {
+        const result = await this.client.send(new DeleteObjectsCommand({
+          Bucket: this.bucket,
+          Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true },
+        }));
+        const errors = result?.Errors ?? [];
+        deleted += keys.length - errors.length;
+        if (errors.length) {
+          throw new Error(`Prefix delete failed for ${errors.length} object(s)`);
+        }
+      }
+      if (!listed?.IsTruncated) return deleted;
+      token = listed.NextContinuationToken;
+      if (!token) return deleted;
+    }
+    throw new Error('Prefix delete exceeded page limit');
   }
 }

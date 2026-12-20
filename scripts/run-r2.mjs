@@ -36,5 +36,11 @@ try {
   process.exitCode = 1;
 } finally {
   clearTimeout(timer);
-  runtime?.close();
+  // Delete the session's R2 prefix (master, playlists, segments) so a
+  // finished manual run leaves nothing behind.
+  const cleanup = await runtime?.close();
+  if (cleanup?.deleted) console.log(`Removed ${cleanup.deleted} R2 object(s)`);
+  if (cleanup?.failed || cleanup?.timedOut) {
+    console.error('R2 cleanup incomplete:', JSON.stringify(cleanup));
+  }
 }
