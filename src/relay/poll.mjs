@@ -19,13 +19,17 @@ import { setTimeout as delay } from 'node:timers/promises';
 // of two cycles per segment on the old grid. An explicit periodMs
 // keeps the fixed-grid behaviour for callers/tests that ask for it.
 //
-// A slow rendition must not hold the others hostage, but publishing the
-// fast tracks without it would break the atomic alignment. So each
-// track keeps its in-flight fetch across cycles: a fetch that misses
-// the per-cycle deadline is left running (never duplicated), the cycle
-// reuses that track's last playlist, and the fresh result is picked up
-// by the next cycle on the grid. Alignment and sync are preserved; the
-// worst case is one grid period without a new segment, not a freeze.
+// A slow rendition must not hold the others hostage. Each track keeps
+// its in-flight fetch across cycles: a fetch that misses the per-cycle
+// deadline is left running, the cycle reuses that track's last
+// playlist (the session holds that track's previous published
+// playlist and publishes the fresh renditions), and the result is
+// picked up when it lands. A fetch still pending a full deadline
+// later is superseded by a fresh one instead of blocking every
+// following cycle behind a hung request (playlist timeout 5s used to
+// freeze one track for several segment periods, then jump +2/+3);
+// results are accepted in fetch-start order, so a superseded fetch
+// landing late can never overwrite a fresher playlist.
 // Delay from a cycle's start to the next cycle's start.
 export function nextPollDelayMs({ changed, segmentMs, unchangedStreak = 0 }) {
   if (!Number.isFinite(segmentMs) || segmentMs <= 0) return 1000;
@@ -35,6 +39,15 @@ export function nextPollDelayMs({ changed, segmentMs, unchangedStreak = 0 }) {
   }
   const retry = 350 * 2 ** Math.min(Math.max(unchangedStreak - 1, 0), 2);
   return Math.min(retry, Math.max(350, segmentMs / 2));
+}
+
+// Failure backoff, capped at one segment period once the session is
+// publishing (see the scheduling loop): a transient failure must not
+// freeze publishing for multiples of the segment duration.
+export function failureBackoffMs(failures, segmentMs) {
+  if (!failures) return 0;
+  const cap = segmentMs ? Math.max(1000, segmentMs) : 30000;
+  return Math.min(cap, 1000 * 2 ** Math.min(failures - 1, 5));
 }
 
 export async function pollSession({
@@ -47,23 +60,57 @@ export async function pollSession({
 }) {
   const master = await readPlaylist(source, signal);
   const tracks = session.discover(master, source);
-  const state = new Map(tracks.map(track => [track, { last: null, pending: null }]));
+  const state = new Map(tracks.map(track => [track,
+    { last: null, pending: null, pendingSince: 0, fetchId: 0, acceptedId: 0 }]));
   let failures = 0;
   let unchangedStreak = 0;
   let nextAt = now();
 
   async function fetchTrack(track) {
     const entry = state.get(track);
-    if (!entry.pending) {
-      entry.pending = Promise.resolve()
+    if (!entry.pending ||
+        (entry.last !== null && now() - entry.pendingSince > playlistTimeoutMs)) {
+      const fetchId = ++entry.fetchId;
+      entry.pendingSince = now();
+      const pending = Promise.resolve()
         .then(() => readPlaylist(track, signal))
-        .then(text => { entry.last = text; entry.pending = null; return text; },
-          error => { entry.pending = null; throw error; });
+        .then(text => {
+          // Accept in fetch-start order: a slow superseded fetch may
+          // still be the freshest result available when it lands,
+          // but never overwrites a result from a fetch started later.
+          if (fetchId > entry.acceptedId) {
+            entry.acceptedId = fetchId;
+            entry.last = text;
+          }
+          if (entry.pending === pending) entry.pending = null;
+          return text;
+        }, error => {
+          if (entry.pending === pending) entry.pending = null;
+          throw error;
+        });
+      entry.pending = pending;
       // A fetch abandoned by the deadline race below must not surface
       // as an unhandled rejection if it later fails.
       entry.pending.catch(() => {});
     }
-    if (entry.last === null) return entry.pending;
+    if (entry.last === null) {
+      // Even the first fetch gets a deadline: a hung first request
+      // used to block the cycle (and therefore the whole channel)
+      // until the transport timeout, with no retry. The fetch keeps
+      // running and its result is accepted if it lands later.
+      let timer;
+      try {
+        return await Promise.race([
+          entry.pending,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('Playlist fetch timeout')),
+              playlistTimeoutMs * 4);
+            timer.unref?.();
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+    }
     let timer;
     try {
       return await Promise.race([
@@ -97,7 +144,13 @@ export async function pollSession({
     const segmentMs = session.refDuration ? session.refDuration * 1000 : null;
     const period = periodMs ?? nextPollDelayMs(
       { changed, segmentMs, unchangedStreak });
-    const backoff = failures ? Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) : 0;
+    // Failure backoff is capped at one segment period once the
+    // session is publishing: the old 1/2/4/8/16/30s ladder turned a
+    // single transient copy failure into a 7-13s publish freeze.
+    // Retrying once per segment period is the same request rate as
+    // normal polling. Before the first segment duration is known
+    // (master fetch failing), the long ladder still applies.
+    const backoff = failureBackoffMs(failures, segmentMs);
     // Boundary alignment anchors on this cycle's start (when the new
     // segment was first seen), not on the previous deadline, so phase
     // error cannot accumulate. The fixed grid keeps its anchor.

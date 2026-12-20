@@ -196,7 +196,7 @@ test('CODECS corrected to AAC-LC and BANDWIDTH covers measured peak + audio + 15
   const master = storage.objects.get('hls-test/test/master.m3u8');
   assert.doesNotMatch(master, /mp4a\.40\.5/);
   assert.match(master, /mp4a\.40\.2/);
-  const bandwidths = [...master.matchAll(/BANDWIDTH=(\d+)/g)].map(m => Number(m[1]));
+  const bandwidths = [...master.matchAll(/(?:^|[:,])BANDWIDTH=(\d+)/gm)].map(m => Number(m[1]));
   // 720p measured peak 2,460,000*8/3.84 = 5,125,000; audio peak
   // 67,000*8/3.84 = 139,583; (5,125,000+139,583)*1.15 = 6,054,271
   // -> rounded up to 6,060,000. Declared was 4,596,000.

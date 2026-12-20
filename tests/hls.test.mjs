@@ -238,16 +238,18 @@ test('advancing live source advances MEDIA-SEQUENCE, adds new and evicts old seg
   assert.deepEqual(sequences, [0, 0, 0, 1, 2, 3]);
   const latest = published.at(-1);
   // Newest source segments are present, evicted ones are gone.
-  assert.match(latest, /s107\.ts/);
-  assert.match(latest, /s108\.ts/);
-  assert.match(latest, /s109\.ts/);
-  assert.doesNotMatch(latest, /s104\.ts|s105\.ts|s106\.ts/);
+  assert.match(latest, /s107-[0-9a-f]{10}\.ts/);
+  assert.match(latest, /s108-[0-9a-f]{10}\.ts/);
+  assert.match(latest, /s109-[0-9a-f]{10}\.ts/);
+  assert.doesNotMatch(latest, /s104-|s105-|s106-/);
   assert.equal(track.window.segments.length, 3);
   assert.equal(track.lastSource.sequence, 109);
   // Evicted segment objects are deleted once their 240s retention passes.
   clock += 300000;
   await track.collect();
-  assert.deepEqual(removed.sort(), [
+  // Object keys carry a source-URI hash after the sequence (stable
+  // g0 folder for the whole session, no generation switch).
+  assert.deepEqual(removed.sort().map(k => k.replace(/-[0-9a-f]{10}\.ts$/, '.ts')), [
     'session/track-0/g0/s104.ts',
     'session/track-0/g0/s105.ts',
     'session/track-0/g0/s106.ts',
@@ -504,7 +506,12 @@ test('deadline scheduling and a slow track do not freeze publishing', async () =
       return this.publicUrl(key);
     },
     async publish(key, body) {
-      if (key.endsWith('track-1.m3u8') && objects.get(key) !== body) {
+      // track-0 is the video variant (discover order: variants
+      // first); it must keep publishing on period while the audio
+      // fetch is slow. The audio track holds its previous playlist
+      // and catches up in sync afterwards instead of freezing the
+      // video with it.
+      if (key.endsWith('track-0.m3u8') && objects.get(key) !== body) {
         publishTimes.push(Date.now() - started);
       }
       objects.set(key, body);

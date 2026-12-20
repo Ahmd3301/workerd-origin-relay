@@ -4,18 +4,56 @@ import { SegmentWindow, renderMedia } from '../hls/window.mjs';
 // segment copies use the runner's full bandwidth in parallel without an
 // unbounded burst of downloads/uploads (each copy may buffer in memory
 // when the origin sends no content-length).
+//
+// Two priorities: copies on the publish critical path (priority 1) jump
+// ahead of queued prefetch copies (priority 0, the next segment copied
+// early during the previous segment's period). Without this, a catch-up
+// cycle's critical copies queued FIFO behind prefetches and behind the
+// other tracks' catch-up copies, serializing into waves that turned a
+// one-segment hiccup into a multi-segment publish gap. A queued
+// prefetch that becomes critical can be upgraded by key.
 export function createLimiter(limit = 8) {
   let active = 0;
   const queue = [];
   const pump = () => {
     while (active < limit && queue.length) {
+      let index = queue.findIndex(entry => entry.priority > 0);
+      if (index === -1) index = 0;
+      const [entry] = queue.splice(index, 1);
       active++;
-      const { task, resolve, reject } = queue.shift();
-      Promise.resolve().then(task).then(resolve, reject)
+      Promise.resolve().then(entry.task).then(entry.resolve, entry.reject)
         .finally(() => { active--; pump(); });
     }
   };
-  return task => new Promise((resolve, reject) => { queue.push({ task, resolve, reject }); pump(); });
+  const run = (task, { priority = 0, key = null } = {}) =>
+    new Promise((resolve, reject) => {
+      queue.push({ task, resolve, reject, priority, key });
+      pump();
+    });
+  run.upgrade = (key) => {
+    const entry = queue.find(item => item.key === key);
+    if (entry) entry.priority = 1;
+  };
+  return run;
+}
+
+// Segment object keys are stable for the whole session: one folder
+// (g0) forever, named by the published (monotonic) sequence plus a
+// hash of the source URI. The old scheme incremented a generation
+// folder (g2 -> g3 -> g4 -> g5 in the field) every time the selected
+// window end moved backwards, which is exactly when a stale origin
+// playlist dragged MEDIA-SEQUENCE back with it. The hash keeps the
+// collision protection the generation folder existed for -- a source
+// restart that reuses a published sequence number for different
+// content lands on a different object -- without any visible folder
+// switch, and the same source segment always maps to the same key.
+export function segmentKeyHash(uri) {
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < uri.length; i++) {
+    hash ^= BigInt(uri.charCodeAt(i));
+    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+  }
+  return hash.toString(16).padStart(16, '0').slice(0, 10);
 }
 
 // Storage operations are supplied by the caller. A playlist is published only
@@ -78,7 +116,17 @@ export class TrackPublisher {
     this.storage = storage;
     this.now = now;
     this.lastSource = null;
+    // Fixed at 0 for the life of the session (see segmentKeyHash):
+    // the folder never switches, whatever the origin does.
     this.generation = 0;
+    // High-water marks of what this track has actually published.
+    // The session refuses to publish a window that would move either
+    // number backwards, so MEDIA-SEQUENCE is monotonic by
+    // construction, not by hoping the origin never rewinds.
+    this.publishedStartSequence = null;
+    this.publishedEndSequence = null;
+    this.publishedDiscontinuitySequence = null;
+    this.rejectedBitrateSamples = 0;
     this.pendingDeletes = [];
     this.targetDuration = null;
     this.maps = new Map();
@@ -109,25 +157,59 @@ export class TrackPublisher {
   // (the old code re-measured the whole window each cycle, which was
   // harmless for a maximum but would bias any percentile/average).
   recordBitrateSamples(selected, copiedAll) {
+    // A sample is bytes*8/EXTINF, so a segment whose EXTINF is far
+    // from the track's normal duration (a truncated or discontinuity
+    // segment carrying a full segment's bytes under a short EXTINF)
+    // produces a doubled/halved bitrate that is not the rendition's
+    // real peak. Enough of those (>=2% of the rolling window) lift
+    // the p98 estimate above anything a player will actually fetch,
+    // which is one way the published BANDWIDTH stayed 1.4-2.5x the
+    // measured segment bitrate after the earlier correction. Reject
+    // duration outliers against the selection's own median (so a
+    // genuinely short-segment origin still measures correctly) and
+    // reject bitrate outliers far above the running median.
+    const durations = selected.map(s => s.duration)
+      .filter(d => Number.isFinite(d) && d > 0).sort((a, b) => a - b);
+    const medianDuration = durations.length
+      ? durations[Math.floor(durations.length / 2)] : 0;
     selected.forEach((source, i) => {
       const bytes = copiedAll[i]?.bytes;
       if (!Number.isFinite(bytes) || bytes <= 0 || !(source.duration > 0)) return;
       if (this.bitrateSamples.has(source.uri)) return;
-      this.bitrateSamples.set(source.uri, bytes * 8 / source.duration);
+      if (medianDuration > 0 &&
+          (source.duration < medianDuration / 2 ||
+           source.duration > medianDuration * 1.5)) {
+        this.rejectedBitrateSamples++;
+        return;
+      }
+      const sample = bytes * 8 / source.duration;
+      if (this.bitrateSamples.size >= 12) {
+        const sorted = [...this.bitrateSamples.values()].sort((a, b) => a - b);
+        const median = sorted[Math.floor(sorted.length / 2)];
+        if (median > 0 && sample > median * 2.5) {
+          this.rejectedBitrateSamples++;
+          return;
+        }
+      }
+      this.bitrateSamples.set(source.uri, sample);
       while (this.bitrateSamples.size > BITRATE_SAMPLE_WINDOW) {
         this.bitrateSamples.delete(this.bitrateSamples.keys().next().value);
       }
     });
   }
 
-  async copySegment(source, generation) {
+  async copySegment(source, { priority = 1 } = {}) {
     const cached = this.copied.get(source.uri);
     if (cached) return cached;
-    if (this.copying.has(source.uri)) return this.copying.get(source.uri);
+    if (this.copying.has(source.uri)) {
+      // A queued prefetch of this segment becomes critical now.
+      if (priority > 0) this.limiter.upgrade?.(`${this.playlistKey}|${source.uri}`);
+      return this.copying.get(source.uri);
+    }
     const task = this.limiter(async () => {
       const prefix = this.playlistKey.replace(/\.m3u8$/, '');
       const extension = new URL(source.uri).pathname.match(/\.(ts|m4s|mp4|aac|mp3|webm)$/i)?.[0].toLowerCase() ?? '.bin';
-      const key = `${prefix}/g${generation}/s${source.sequence}${extension}`;
+      const key = `${prefix}/g0/s${source.sequence}-${segmentKeyHash(source.uri)}${extension}`;
       const [result, map] = await Promise.all([
         this.storage.copy(source.uri, key),
         source.map ? this.copyMap(source.map, prefix) : null,
@@ -139,7 +221,8 @@ export class TrackPublisher {
       const copied = { uri, map, objectKey: key, bytes };
       this.copied.set(source.uri, copied);
       return copied;
-    }).finally(() => this.copying.delete(source.uri));
+    }, { priority, key: `${this.playlistKey}|${source.uri}` })
+      .finally(() => this.copying.delete(source.uri));
     this.copying.set(source.uri, task);
     return task;
   }
@@ -158,8 +241,9 @@ export class TrackPublisher {
 
   // Build the next window from an explicitly selected, already aligned
   // segment list without publishing or committing anything. The session
-  // prepares every track first and only then publishes all playlists, so
-  // no rendition can advance a segment ahead of the others.
+  // prepares publishable tracks in parallel under a copy deadline and
+  // publishes those that are ready; a slow or failing track holds its
+  // previous playlist instead of freezing every rendition.
   async prepare(media, selected, { discontinuitySequence = 0, start = null, targetDuration = null } = {}) {
     // Last line of defence for the published playlist, whatever the
     // caller selected: never publish the same segment URI twice under
@@ -169,28 +253,44 @@ export class TrackPublisher {
     // contiguously and marking a discontinuity. PROGRAM-DATE-TIME,
     // already attached by the session, keeps cross-track sync.
     selected = sanitizeSelection(selected);
-    let generation = this.generation;
-    if (this.lastSource && selected.length &&
-        selected.at(-1).sequence < this.lastSource.sequence) generation++;
+    // No generation increment on a backwards window any more: the
+    // session holds such a cycle instead of publishing it, and the
+    // object key's source hash (not a folder switch) prevents any
+    // collision if a restart reuses a sequence number.
     const next = new SegmentWindow(this.window.capacity);
-    next.discontinuitySequence = discontinuitySequence;
+    // DISCONTINUITY-SEQUENCE must never decrease either (an origin
+    // restart can reset it); hold the published high-water mark.
+    next.discontinuitySequence = Math.max(discontinuitySequence,
+      this.publishedDiscontinuitySequence ?? 0);
     next.start = start;
-    const copiedAll = await Promise.all(selected.map(source => this.copySegment(source, generation)));
+    const copiedAll = await Promise.all(selected.map(source => this.copySegment(source)));
     selected.forEach((source, i) => next.append({ ...source, ...copiedAll[i], sourceUri: source.uri }));
     const selectedKeys = new Set(next.segments.map(s => s.objectKey));
     const removed = this.window.segments.filter(s => !selectedKeys.has(s.objectKey));
     this.recordBitrateSamples(selected, copiedAll);
     const body = renderMedia(next, { targetDuration: targetDuration ?? media.targetDuration, start });
     const changed = body !== this.lastBody;
-    return { media, selected, next, removed, body, generation, changed };
+    return { media, selected, next, removed, body, generation: 0, changed,
+      startSequence: selected[0]?.sequence ?? null,
+      endSequence: selected.at(-1)?.sequence ?? null };
   }
 
   commit(prepared) {
     this.window = prepared.next;
-    this.generation = prepared.generation;
     this.lastSource = prepared.selected.at(-1) ?? this.lastSource;
     this.targetDuration = prepared.media.targetDuration;
     this.lastBody = prepared.body;
+    if (prepared.startSequence !== null) {
+      this.publishedStartSequence = Math.max(
+        this.publishedStartSequence ?? -Infinity, prepared.startSequence);
+    }
+    if (prepared.endSequence !== null) {
+      this.publishedEndSequence = Math.max(
+        this.publishedEndSequence ?? -Infinity, prepared.endSequence);
+    }
+    this.publishedDiscontinuitySequence = Math.max(
+      this.publishedDiscontinuitySequence ?? 0,
+      prepared.next.discontinuitySequence);
     this.scheduleDeletes(prepared.removed,
       new Set(prepared.next.segments.map(s => s.objectKey)));
   }
@@ -198,7 +298,6 @@ export class TrackPublisher {
   async update(media) {
     if (!media.segments.length) return false;
     let incoming = media.segments;
-    let generation = this.generation;
     let discontinuity = false;
     if (!this.lastSource) incoming = incoming.slice(-1);
     else {
@@ -210,7 +309,9 @@ export class TrackPublisher {
       } else if (incoming[0].sequence > last.sequence + 1) {
         discontinuity = true;
       } else {
-        generation++;
+        // Source restart/rewind: published numbering continues from
+        // the window's own nextSequence (never backwards) and the
+        // object key hash prevents collision; no folder switch.
         discontinuity = true;
         incoming = incoming.slice(-1);
       }
@@ -227,7 +328,7 @@ export class TrackPublisher {
     next.discontinuitySequence = this.window.discontinuitySequence;
     const removed = [];
     const copiedIncoming = await Promise.all(
-      incoming.map(source => this.copySegment(source, generation)));
+      incoming.map(source => this.copySegment(source)));
     this.recordBitrateSamples(incoming, copiedIncoming);
     for (const source of incoming) {
       const { uri, map, objectKey: key } = this.copied.get(source.uri);
@@ -239,9 +340,16 @@ export class TrackPublisher {
     await this.storage.publish(this.playlistKey, body);
     this.lastBody = body;
     this.window = next;
-    this.generation = generation;
     this.lastSource = incoming.at(-1);
     this.targetDuration = media.targetDuration;
+    if (next.segments.length) {
+      this.publishedStartSequence = Math.max(
+        this.publishedStartSequence ?? -Infinity, next.segments[0].sequence);
+      this.publishedEndSequence = Math.max(
+        this.publishedEndSequence ?? -Infinity, next.segments.at(-1).sequence);
+      this.publishedDiscontinuitySequence = Math.max(
+        this.publishedDiscontinuitySequence ?? 0, next.discontinuitySequence);
+    }
     this.scheduleDeletes(removed, new Set(next.segments.map(s => s.objectKey)));
     return true;
   }
