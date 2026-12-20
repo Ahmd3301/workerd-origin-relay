@@ -274,7 +274,21 @@ export class PlaylistSession {
     this.lastTrackError = null;
     this.stats = { advances: 0, regressionsHeld: 0, laggingHolds: 0,
       copyDeadlineHolds: 0, copyFailures: 0, restartsRemapped: 0,
-      maxPublishGapMs: 0 };
+      maxPublishGapMs: 0, partialPublishes: 0, noAdvancePublishes: 0 };
+    // Detail of the most recent updateAll() for the poll scheduler:
+    // a playlist body can change without the live edge advancing
+    // (EXT-X-START jitter decay), and an advance can be partial
+    // (some core renditions held by a slow copy or a stale origin
+    // playlist). Scheduling a full segment period after either one
+    // was the freeze amplifier measured live: segment objects land
+    // in R2 within ~0.5s of each other, yet consecutive sequences
+    // showed 6.5-7.0s first-object gaps and same-sequence spreads
+    // up to 7.5s, because ready renditions waited a whole poll
+    // period behind a partial publish. The scheduler must retry
+    // quickly until every core rendition is at the candidate edge.
+    this.lastPublishInfo = { changed: false, advanced: false,
+      partial: false, heldCore: 0, candidateEnd: null,
+      publishedEnd: null };
     this.collecting = null;
     this.closed = false;
     this.cleaning = null;
@@ -335,6 +349,7 @@ export class PlaylistSession {
   // all playlists published together.
   async updateAll(entries) {
     if (this.closed) return false;
+    const endBefore = this.publishedEndSequence;
     const parsed = [];
     for (const [source, text] of entries) {
       const track = this.tracks.get(source);
@@ -716,6 +731,9 @@ export class PlaylistSession {
           candidateEnd < this.publishedEndSequence) {
         this.stats.regressionsHeld++;
       }
+      this.lastPublishInfo = { changed: false, advanced: false,
+        partial: true, heldCore: heldCore.length,
+        candidateEnd, publishedEnd: this.publishedEndSequence };
       return false;
     }
 
@@ -809,6 +827,9 @@ export class PlaylistSession {
       }
     }
     if (!prepared.length) {
+      this.lastPublishInfo = { changed: false, advanced: false,
+        partial: true, heldCore: coreIndices.length,
+        candidateEnd: targetEnd, publishedEnd: this.publishedEndSequence };
       // Nothing could publish: surface the error so the poll loop
       // backs off (capped at one segment period) instead of retrying
       // a failing copy every few hundred milliseconds.
@@ -883,6 +904,26 @@ export class PlaylistSession {
         }
       }
     }
+    // Scheduler detail: advanced only if the session high-water
+    // mark moved; partial if any ready core rendition is still
+    // behind the candidate edge (held, lagging, copy-deadline or
+    // failed) or the published edge did not reach the candidate.
+    const heldReadyCore = coreIndices.filter(i =>
+      parsed[i].track.ready &&
+      (parsed[i].track.publisher.publishedEndSequence ?? -Infinity) < targetEnd);
+    const advanced = this.publishedEndSequence !== null &&
+      (endBefore === null || this.publishedEndSequence > endBefore);
+    this.lastPublishInfo = {
+      changed,
+      advanced,
+      partial: heldReadyCore.length > 0 ||
+        (this.publishedEndSequence ?? -Infinity) < targetEnd,
+      heldCore: heldReadyCore.length,
+      candidateEnd: targetEnd,
+      publishedEnd: this.publishedEndSequence,
+    };
+    if (this.lastPublishInfo.partial) this.stats.partialPublishes++;
+    if (changed && !advanced) this.stats.noAdvancePublishes++;
     // Cleanup and master republication run in the background: neither
     // affects the playlists just published, and awaiting them added
     // their latency to every publish period. Deletion still happens
