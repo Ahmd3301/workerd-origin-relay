@@ -11,6 +11,7 @@
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { createUsageFromEnv } from '../src/usage.mjs';
 
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
@@ -111,7 +112,7 @@ async function readJsonBody(req) {
 // Default HLS starter: the R2 session from src/runtime, fetching the
 // source with the same Origin/Referer/User-Agent the relay would use,
 // so Origin-protected playlists and segments work through the engine.
-export async function startR2HlsSession({ source, origin, userAgent, referer, capacity, env = process.env }) {
+export async function startR2HlsSession({ source, origin, userAgent, referer, capacity, usage, env = process.env }) {
   const { createR2Session } = await import('../src/runtime/r2-session.mjs');
   const controller = new AbortController();
   const runtime = createR2Session({
@@ -121,6 +122,7 @@ export async function startR2HlsSession({ source, origin, userAgent, referer, ca
     capacity,
     signal: controller.signal,
     headers: upstreamHeaders({ origin, userAgent, referer }),
+    usage,
   });
   const done = runtime.run(source, {
     onError({ failures }) { console.error('HLS track update failed; attempt', failures); },
@@ -172,12 +174,14 @@ export function createRelayServer({
   hlsStopTimeoutMs = 10000,
   startHls = startR2HlsSession,
   fetchImpl = fetch,
+  usage = createUsageFromEnv(),
 } = {}) {
   const upHosts = upstreamHosts instanceof Set ? upstreamHosts : hostList(upstreamHosts);
   const orgHosts = originHosts instanceof Set ? originHosts : hostList(originHosts);
   const hlsSessions = new Map(); // id -> { source, session, state, error }
 
   async function handleRelay(req, res, url) {
+    usage.relayRequest();
     const target = allowedHttpsUrl(url.searchParams.get('u'), upHosts);
     const origin = allowedOrigin(url.searchParams.get('o'), orgHosts);
     if (!target || !origin) return sendText(res, 400, 'invalid relay target');
@@ -194,11 +198,13 @@ export function createRelayServer({
         const value = upstream.headers.get(name);
         if (value) out[name] = value;
       }
+      if (upstream.status >= 400) usage.relayError();
       res.writeHead(upstream.status, out);
       if (req.method === 'HEAD' || !upstream.body) return res.end();
-      for await (const chunk of upstream.body) res.write(chunk);
+      for await (const chunk of upstream.body) { usage.relayBytes(chunk.length); res.write(chunk); }
       res.end();
     } catch {
+      usage.relayError();
       if (!res.headersSent) sendText(res, 502, 'upstream request failed');
       else res.end();
     }
@@ -266,6 +272,7 @@ export function createRelayServer({
         userAgent: cleanHeaderValue(body.ua),
         referer: cleanHeaderValue(body.rf),
         capacity,
+        usage,
       });
       const entry = { source: target.href, session, state: 'starting', error: null };
       hlsSessions.set(id, entry);
@@ -288,6 +295,11 @@ export function createRelayServer({
       if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
         if (!authed) return sendText(res, 403, 'forbidden');
         return await handleRelay(req, res, url);
+      }
+      if (url.pathname === '/usage' && req.method === 'GET') {
+        if (!authed) return sendJson(res, 403, { error: 'forbidden' });
+        if (!usage.enabled) return sendJson(res, 503, { error: 'usage_disabled' });
+        return sendJson(res, 200, usage.snapshot({ history: url.searchParams.get('history') === '1' }));
       }
       if (url.pathname === '/hls') {
         if (!authed) return sendJson(res, 403, { error: 'forbidden' });
@@ -340,7 +352,8 @@ export function createRelayServer({
     hlsSessions.clear();
     await Promise.all(entries.map(stopEntry));
   };
-  server.on('close', () => { void server.stopHlsSessions(); });
+  usage.start();
+  server.on('close', () => { usage.stop(); void server.stopHlsSessions(); });
   return server;
 }
 

@@ -36,15 +36,35 @@ async function readObject(url, signal, headers, fetchImpl) {
   return { body: Buffer.concat(chunks), length: size, contentType };
 }
 
-export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl }) {
+export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage }) {
   if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
   const objectClient = client ?? new S3Client({
     region: 'auto',
     endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
   });
-  const storage = new R2Storage({ client: objectClient, bucket, publicBase,
-    readSource: url => readObject(url, signal, headers, fetchImpl) });
+  // Count every real R2 HTTP attempt, including SDK retries: a
+  // deserialize-step middleware sits inside the retry loop, so it runs
+  // once per attempt. Guarded so monitoring can never break storage.
+  let countAttempts = true;
+  try {
+    if (usage?.enabled && objectClient.middlewareStack && !objectClient.__usageCounted) {
+      objectClient.middlewareStack.add(next => async args => {
+        try { usage.r2Attempt(Array.isArray(args.schema) ? args.schema[2] : 'Unknown'); } catch { /* ignore */ }
+        return next(args);
+      }, { step: 'deserialize', priority: 'low', name: 'usage-attempt-counter' });
+      objectClient.__usageCounted = true;
+      countAttempts = false;
+    }
+  } catch { countAttempts = true; }
+  const storage = new R2Storage({ client: objectClient, bucket, publicBase, usage, countAttempts,
+    readSource: async url => {
+      try {
+        const result = await readObject(url, signal, headers, fetchImpl);
+        usage?.engineFetch('segment', result.length);
+        return result;
+      } catch (error) { usage?.engineError(); throw error; }
+    } });
   // Every session gets a unique random prefix, owned by this session
   // alone; that is what makes the whole-prefix sweep in close() safe:
   // it can never touch another channel's objects.
@@ -64,7 +84,13 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, r
         // stops waiting for a late track after 800ms and reuses its last
         // playlist, so one slow rendition cannot freeze the others or
         // add seconds to the publish lag.
-        readPlaylist: async url => (await readResponse(url, signal, headers, fetchImpl, 5000)).text(),
+        readPlaylist: async url => {
+          try {
+            const text = await (await readResponse(url, signal, headers, fetchImpl, 5000)).text();
+            usage?.engineFetch('playlist', text.length);
+            return text;
+          } catch (error) { usage?.engineError(); throw error; }
+        },
         ...options,
       });
     },

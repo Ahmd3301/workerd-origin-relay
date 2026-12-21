@@ -2,11 +2,24 @@ import { PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command, DeleteObje
 
 // The caller supplies the object-store client and the source reader.
 export class R2Storage {
-  constructor({ client, bucket, publicBase, readSource }) {
+  constructor({ client, bucket, publicBase, readSource, usage, countAttempts = true }) {
     this.client = client;
     this.bucket = bucket;
     this.publicBase = new URL(publicBase.endsWith('/') ? publicBase : publicBase + '/');
     this.readSource = readSource;
+    this.usage = usage;
+    this.countAttempts = countAttempts;
+  }
+
+  // Thin usage hook: one logical op here; real HTTP attempts (including
+  // SDK retries) are counted by middleware after the retry layer when
+  // countAttempts is false. Never throws into the storage path.
+  async send(command) {
+    try {
+      this.usage?.r2Logical();
+      if (this.countAttempts) this.usage?.r2Attempt(command?.constructor?.name?.replace(/Command$/, '') || 'Unknown');
+    } catch { /* monitoring must never break storage */ }
+    return this.client.send(command);
   }
 
   publicUrl(key) {
@@ -16,7 +29,7 @@ export class R2Storage {
   async copy(source, key) {
     const { body, length, contentType } = await this.readSource(source);
     if (!Number.isSafeInteger(length) || length < 0) throw new Error('Source length is required');
-    await this.client.send(new PutObjectCommand({
+    await this.send(new PutObjectCommand({
       Bucket: this.bucket, Key: key, Body: body, ContentLength: length,
       ContentType: contentType || 'application/octet-stream',
       // Segments are immutable and uniquely named, but they are
@@ -34,7 +47,7 @@ export class R2Storage {
 
   async publish(key, text) {
     const master = key.endsWith('/master.m3u8');
-    await this.client.send(new PutObjectCommand({
+    await this.send(new PutObjectCommand({
       Bucket: this.bucket, Key: key, Body: text,
       ContentType: 'application/vnd.apple.mpegurl',
       // Media playlists are rewritten every few seconds as the live window
@@ -56,7 +69,7 @@ export class R2Storage {
   }
 
   async remove(key) {
-    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+    await this.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
   }
 
   // Batched retention delete: one DeleteObjects request (one R2
@@ -66,7 +79,7 @@ export class R2Storage {
   async removeMany(keys) {
     for (let i = 0; i < keys.length; i += 1000) {
       const batch = keys.slice(i, i + 1000);
-      const result = await this.client.send(new DeleteObjectsCommand({
+      const result = await this.send(new DeleteObjectsCommand({
         Bucket: this.bucket,
         Delete: { Objects: batch.map(Key => ({ Key })), Quiet: true },
       }));
@@ -98,14 +111,14 @@ export class R2Storage {
     let deleted = 0;
     let token;
     for (let page = 0; page < 100; page++) {
-      const listed = await this.client.send(new ListObjectsV2Command({
+      const listed = await this.send(new ListObjectsV2Command({
         Bucket: this.bucket, Prefix: prefix, ContinuationToken: token,
       }));
       const keys = (listed?.Contents ?? [])
         .map(object => object.Key)
         .filter(key => typeof key === 'string' && key.startsWith(prefix));
       if (keys.length) {
-        const result = await this.client.send(new DeleteObjectsCommand({
+        const result = await this.send(new DeleteObjectsCommand({
           Bucket: this.bucket,
           Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true },
         }));
