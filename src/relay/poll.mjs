@@ -273,10 +273,16 @@ export async function pollSession({
     }
     const segmentMs = session.refDuration ? session.refDuration * 1000 : null;
     const info = session.lastPublishInfo;
-    const period = periodMs ?? nextPollDelayMs(
+    // A paced (smoothed) release is due at a known time: wake for
+    // it instead of the boundary schedule, so the held segment
+    // releases on time without hammering the source meanwhile.
+    const period = periodMs ?? (info?.paced && info.releaseInMs
+      ? Math.min(Math.max(info.releaseInMs, 100),
+          segmentMs ?? info.releaseInMs)
+      : nextPollDelayMs(
       { changed, segmentMs, unchangedStreak, partialStreak,
         advanced: info ? info.advanced : null,
-        partial: Boolean(info?.partial), heldOnly });
+        partial: Boolean(info?.partial), heldOnly }));
     // Failure backoff is capped at one segment period once the
     // session is publishing: the old 1/2/4/8/16/30s ladder turned a
     // single transient copy failure into a 7-13s publish freeze.
