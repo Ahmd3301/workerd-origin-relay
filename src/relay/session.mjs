@@ -1,6 +1,7 @@
 import { parseMaster, parseMedia } from '../hls/playlist.mjs';
 import { renderMaster } from '../hls/window.mjs';
 import { TrackPublisher, createLimiter } from './track.mjs';
+import { sameAudio } from '../hls/audio-signature.mjs';
 
 
 // EXT-X-START is NOT copied from the origin any more. The origin's
@@ -1189,7 +1190,7 @@ export class PlaylistSession {
   // joiners may be offered that stale rendition until then. Stopping
   // deletes the whole session prefix; starting again creates a new
   // session with a new prefix and writes its own single master.
-  buildMaster() {
+  buildMaster(perceptualDuplicates = new Set()) {
     const trackFor = uri => this.tracks.get(uri);
     const audioPeakByGroup = new Map();
     const audioAverageByGroup = new Map();
@@ -1223,13 +1224,14 @@ export class PlaylistSession {
       if (attrs.TYPE === 'AUDIO' && rendition.uri) {
         const publisher = trackFor(rendition.uri)?.publisher;
         const kept = keptAudioByGroup.get(attrs['GROUP-ID']) ?? [];
-        const duplicate = publisher && kept.some(other => {
+        const duplicate = perceptualDuplicates.has(rendition.uri) ||
+          (publisher && kept.some(other => {
           const common = [...publisher.audioFingerprints.keys()]
             .filter(seq => other.audioFingerprints.has(seq));
           return common.length >= 4 && common.every(seq =>
             publisher.audioFingerprints.get(seq) ===
               other.audioFingerprints.get(seq));
-        });
+        }));
         if (duplicate) {
           this.disabledTracks.add(rendition.uri);
           continue;
@@ -1316,6 +1318,38 @@ export class PlaylistSession {
     });
   }
 
+  // Re-encoded duplicate audio (same content, different AAC bytes)
+  // is invisible to exact fingerprints; compare decoded envelopes
+  // of common-sequence samples within each audio group. Bounded:
+  // at most 2 segment pairs per rendition pair, once per session,
+  // before the sole master. Any failure keeps every rendition.
+  async perceptualDuplicateAudio() {
+    const duplicates = new Set();
+    const byGroup = new Map();
+    for (const rendition of this.master.renditions) {
+      if (rendition.attrs.TYPE !== 'AUDIO' || !rendition.uri) continue;
+      const group = rendition.attrs['GROUP-ID'];
+      if (!byGroup.has(group)) byGroup.set(group, []);
+      byGroup.get(group).push(rendition);
+    }
+    for (const renditions of byGroup.values()) {
+      const kept = [];
+      for (const rendition of renditions) {
+        const publisher = this.tracks.get(rendition.uri)?.publisher;
+        let duplicate = false;
+        if (publisher?.audioSamples?.size)
+          for (const other of kept)
+            if (await sameAudio(publisher.audioSamples,
+                other.audioSamples).catch(() => false)) {
+              duplicate = true; break;
+            }
+        if (duplicate) duplicates.add(rendition.uri);
+        else if (publisher) kept.push(publisher);
+      }
+    }
+    return duplicates;
+  }
+
   async publishMasterOnce() {
     if (this.closed || this.masterPublished) return;
     if (this.masterPublication) return this.masterPublication;
@@ -1353,7 +1387,10 @@ export class PlaylistSession {
       return this.storage.playlistUrl ? this.storage.playlistUrl(key)
         : this.storage.publicUrl(key);
     };
-    const master = renderMaster(this.buildMaster(), resolve, resolve);
+    const perceptualDuplicates = await this.perceptualDuplicateAudio()
+      .catch(() => new Set());
+    const master = renderMaster(
+      this.buildMaster(perceptualDuplicates), resolve, resolve);
     this.masterPublication = this.storage.publish(`${this.baseKey}/master.m3u8`, master)
       .then(() => {
         this.masterPublished = true;

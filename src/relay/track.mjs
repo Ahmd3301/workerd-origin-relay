@@ -160,6 +160,7 @@ export class TrackPublisher {
     // session to drop duplicate audio renditions and declare the
     // real FRAME-RATE in the sole master.
     this.audioFingerprints = new Map();
+    this.audioSamples = new Map();
     this.frameRateSamples = [];
     this.copying = new Map();
     this.mapCopying = new Map();
@@ -187,6 +188,9 @@ export class TrackPublisher {
           this.audioFingerprints.delete(this.audioFingerprints.keys().next().value);
         }
       }
+      if (inspect.audioSample && Number.isSafeInteger(source.sequence) &&
+          this.audioSamples.size < 4 && !this.audioSamples.has(source.sequence))
+        this.audioSamples.set(source.sequence, inspect.audioSample);
       if (inspect.videoFrames > 0 && source.duration > 0 &&
           this.frameRateSamples.length < 64) {
         this.frameRateSamples.push(inspect.videoFrames / source.duration);
