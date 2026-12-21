@@ -19,7 +19,8 @@ test('object storage writes media and playlists with distinct cache metadata', a
   // A media playlist is rewritten as the live window advances; any shared
   // cache storing it freezes MEDIA-SEQUENCE for the player.
   assert.equal(calls[1].input.CacheControl, 'no-store');
-  assert.equal(calls[2].input.CacheControl, 'public, max-age=10');
+  // The master is written once per session and immutable: 3h TTL.
+  assert.equal(calls[2].input.CacheControl, 'public, max-age=10800');
   assert.equal(calls[3].input.Key, 'session/a.ts');
 });
 

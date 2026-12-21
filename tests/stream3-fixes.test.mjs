@@ -329,7 +329,7 @@ test('30 cycles with injected stale/slow/failing audio: video end advances exact
   assert.ok(Math.abs(firstPdt(storage, 0) - firstPdt(storage, 1)) < 50);
 });
 
-test('frozen audio rendition is withheld from master while alternative exists, reappears on catch-up', async () => {
+test('frozen audio rendition stays in the sole master and recovers in place', async () => {
   const master2 = ['#EXTM3U',
     '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="ara",DEFAULT=YES,URI="ara.m3u8"',
     '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="eng",DEFAULT=NO,URI="eng.m3u8"',
@@ -349,24 +349,26 @@ test('frozen audio rendition is withheld from master while alternative exists, r
       range(engFrom, 10).map(i => `https://origin.example/eng/${stamp(T0 + i * DUR + 0.029)}.ts`))],
   ];
   await session.updateAll(cycle(100));
-  assert.match(storage.objects.get('hls-test/x/master.m3u8'), /NAME="eng"/);
+  const soleMaster = storage.objects.get('hls-test/x/master.m3u8');
+  assert.match(soleMaster, /NAME="eng"/);
   // English audio freezes; Arabic + video keep advancing.
   for (let from = 101; from <= 105; from++) {
     clock += 3840;
     await session.updateAll(cycle(from, 100));
   }
-  clock += 6000; // past master republish throttle
+  clock += 6000;
   await session.updateAll(cycle(106, 100));
-  await sleep(10); // background master republication
-  const masterBody = storage.objects.get('hls-test/x/master.m3u8');
-  assert.match(masterBody, /NAME="ara"/);
-  assert.doesNotMatch(masterBody, /NAME="eng"/,
-    'frozen rendition withheld from new joiners');
-  // It recovers and reappears.
+  // The master is never rewritten, so the frozen rendition stays
+  // announced at its fixed URL; there is no second master to
+  // withdraw it from new joiners.
+  assert.equal(storage.objects.get('hls-test/x/master.m3u8'), soleMaster);
+  assert.match(soleMaster, /NAME="ara"/);
+  assert.match(soleMaster, /NAME="eng"/);
+  // It recovers and its fixed playlist advances in place.
   clock += 6000;
   await session.updateAll(cycle(107));
-  await sleep(10);
-  assert.match(storage.objects.get('hls-test/x/master.m3u8'), /NAME="eng"/);
+  assert.equal(storage.objects.get('hls-test/x/master.m3u8'), soleMaster);
+  assert.match(storage.objects.get('hls-test/x/track-2.m3u8'), /#EXT-X-MEDIA-SEQUENCE:/);
 });
 
 test('poll: hung first playlist fetch times out and retries instead of freezing the channel', async () => {
