@@ -13,10 +13,11 @@ import { SegmentWindow, renderMedia } from '../hls/window.mjs';
 // one-segment hiccup into a multi-segment publish gap. A queued
 // prefetch that becomes critical can be upgraded by key.
 export function createLimiter(limit = 8) {
+  let currentLimit = limit;
   let active = 0;
   const queue = [];
   const pump = () => {
-    while (active < limit && queue.length) {
+    while (active < currentLimit && queue.length) {
       let index = queue.findIndex(entry => entry.priority > 0);
       if (index === -1) index = 0;
       const [entry] = queue.splice(index, 1);
@@ -30,6 +31,13 @@ export function createLimiter(limit = 8) {
       queue.push({ task, resolve, reject, priority, key });
       pump();
     });
+  // The session sizes this from the source itself (see discover()):
+  // tracks = variants + renditions actually present in the master,
+  // never a number assumed in advance.
+  run.setLimit = (next) => {
+    if (Number.isSafeInteger(next) && next >= 1) { currentLimit = next; pump(); }
+  };
+  run.getLimit = () => currentLimit;
   run.upgrade = (key) => {
     const entry = queue.find(item => item.key === key);
     if (entry) entry.priority = 1;
@@ -101,6 +109,18 @@ export function peakBitrateEstimate(samples) {
   const index = Math.min(sorted.length - 1,
     Math.ceil(BITRATE_PEAK_PERCENTILE * sorted.length) - 1);
   return sorted[Math.max(0, index)];
+}
+
+// storage.copy() adapters return either the public URL string or
+// { uri, bytes } when they know the copied size (the R2 adapter does).
+// Every caller must go through this normalizer: copyMap() once took
+// the raw result as a string, so CMAF/fMP4 playlists were published
+// with EXT-X-MAP:URI="[object Object]" and no player could start,
+// while TS sources (no init map) worked fine.
+export function copyResultUri(result) {
+  const uri = typeof result === 'string' ? result : result?.uri;
+  if (typeof uri !== 'string' || !uri) throw new Error('Storage copy returned no URI');
+  return uri;
 }
 
 export class TrackPublisher {
@@ -208,15 +228,13 @@ export class TrackPublisher {
     }
     const task = this.limiter(async () => {
       const prefix = this.playlistKey.replace(/\.m3u8$/, '');
-      const extension = new URL(source.uri).pathname.match(/\.(ts|m4s|mp4|aac|mp3|webm)$/i)?.[0].toLowerCase() ?? '.bin';
+      const extension = new URL(source.uri).pathname.match(/\.[a-z0-9]{2,5}$/i)?.[0].toLowerCase() ?? '.bin';
       const key = `${prefix}/g0/s${source.sequence}-${segmentKeyHash(source.uri)}${extension}`;
       const [result, map] = await Promise.all([
         this.storage.copy(source.uri, key),
         source.map ? this.copyMap(source.map, prefix) : null,
       ]);
-      // storage.copy may return just the public URL (older adapters)
-      // or { uri, bytes } when it knows the copied size.
-      const uri = typeof result === 'string' ? result : result.uri;
+      const uri = copyResultUri(result);
       const bytes = typeof result === 'string' ? null : (result.bytes ?? null);
       const copied = { uri, map, objectKey: key, bytes };
       this.copied.set(source.uri, copied);
@@ -231,9 +249,10 @@ export class TrackPublisher {
     if (this.maps.has(mapUri)) return this.maps.get(mapUri);
     if (!this.mapCopying.has(mapUri)) {
       const index = this.maps.size + this.mapCopying.size;
+      const extension = new URL(mapUri).pathname.match(/\.[a-z0-9]{2,5}$/i)?.[0].toLowerCase() ?? '.mp4';
       this.mapCopying.set(mapUri,
-        this.storage.copy(mapUri, `${prefix}/init-${index}.mp4`)
-          .then(uri => { this.maps.set(mapUri, uri); return uri; })
+        this.storage.copy(mapUri, `${prefix}/init-${index}${extension}`)
+          .then(result => { const uri = copyResultUri(result); this.maps.set(mapUri, uri); return uri; })
           .finally(() => this.mapCopying.delete(mapUri)));
     }
     return this.mapCopying.get(mapUri);

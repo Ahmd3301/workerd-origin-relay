@@ -46,8 +46,9 @@ export function renderMedia(window, { targetDuration, ended = false, start = nul
   let previousMap;
   for (const segment of segments) {
     if (segment.discontinuity) lines.push('#EXT-X-DISCONTINUITY');
-    if (segment.map && segment.map !== previousMap) lines.push(`#EXT-X-MAP:URI="${segment.map}"`);
-    previousMap = segment.map;
+    const mapUri = typeof segment.map === 'string' ? segment.map : segment.map?.uri;
+    if (mapUri && mapUri !== previousMap) lines.push(`#EXT-X-MAP:URI="${mapUri}"`);
+    previousMap = mapUri;
     if (segment.programDateTime) lines.push(`#EXT-X-PROGRAM-DATE-TIME:${segment.programDateTime}`);
     lines.push(`#EXTINF:${segment.duration.toFixed(6)},`, segment.uri);
   }
