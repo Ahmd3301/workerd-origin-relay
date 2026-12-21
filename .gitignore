@@ -1,0 +1,4 @@
+node_modules/
+config.runtime.capnp
+cloudflared.log
+workerd.log
