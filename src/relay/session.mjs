@@ -249,6 +249,7 @@ export class PlaylistSession {
     this.collectIntervalMs = collectIntervalMs;
     this.lastCollectAt = null;
     this.masterSignature = null;
+    this.masterStructuralSignature = null;
     // Optional EXT-X-START magnitude override (seconds behind the
     // published live edge); null derives it from the segment duration.
     this.startOffsetSeconds = startOffsetSeconds;
@@ -1113,10 +1114,18 @@ export class PlaylistSession {
     };
     const master = renderMaster(this.buildMaster(), resolve, resolve);
     const changed = master !== this.masterSignature;
+    // BANDWIDTH/AVERAGE-BANDWIDTH drift a little with every measured
+    // segment; treating that as a master change republished it every
+    // ~10s (31 Class A in 5 minutes in the field). Only structural
+    // changes (track set, codecs, URLs) may republish early;
+    // bandwidth-only drift rides the normal 60s republish, so a
+    // steady session costs ~6 master Puts per 5 minutes.
+    const structural = master.replace(/A?V?E?R?A?G?E?-?BANDWIDTH=\d+/g, 'BANDWIDTH=N');
+    const structuralChanged = structural !== this.masterStructuralSignature;
     const lastAttempt = Math.max(this.masterPublishedAt ?? -Infinity,
       this.masterAttemptedAt ?? -Infinity);
     if (this.masterPublished && now - lastAttempt < 5000) return;
-    if (this.masterPublished && !changed &&
+    if (this.masterPublished && !structuralChanged &&
         now - lastAttempt < this.masterRepublishMs) return;
     if (!this.masterPublication) {
       this.masterAttemptedAt = now;
@@ -1125,6 +1134,7 @@ export class PlaylistSession {
           this.masterPublished = true;
           this.masterPublishedAt = this.now();
           this.masterSignature = master;
+          this.masterStructuralSignature = structural;
           this.masterError = null;
         })
         .catch(error => {
