@@ -291,7 +291,7 @@ test('aligned atomic publishing keeps audio and video windows in sync', async ()
       // Engine-owned low-latency start: one segment + margin, not the
       // origin's -12 clamped to the 3-segment window (-7.680).
       assert.match(body, /#EXT-X-START:TIME-OFFSET=-4\.480,PRECISE=YES/);
-      assert.match(body, /#EXT-X-DISCONTINUITY-SEQUENCE:95028/);
+      assert.match(body, /#EXT-X-DISCONTINUITY-SEQUENCE:0/, 'origin counter normalized to session');
       assert.equal(parseMedia(body, 'https://cdn.test/').segments.length, 3);
     }
   }

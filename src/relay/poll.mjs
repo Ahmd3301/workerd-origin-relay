@@ -32,25 +32,35 @@ import { setTimeout as delay } from 'node:timers/promises';
 // landing late can never overwrite a fresher playlist.
 // Delay from a cycle's start to the next cycle's start.
 export function nextPollDelayMs({ changed, segmentMs, unchangedStreak = 0,
-  advanced = null, partial = false }) {
+  advanced = null, partial = false, partialStreak = 0 }) {
   if (!Number.isFinite(segmentMs) || segmentMs <= 0) return 1000;
-  // A partial advance (some core renditions held) or a body-only
-  // change with no live-edge advance (EXT-X-START decay) must retry
-  // quickly: waiting a full segment period here is what turned a
-  // one-track hiccup into a 7-12s freeze for that rendition, then
-  // a +2/+3 jump, even though its segment copy had long landed.
-  if (partial) return 500;
-  if (changed && advanced === false) return 350;
-  if (changed) {
-    const lead = Math.min(350, segmentMs * 0.1);
-    return Math.max(250, segmentMs - lead);
+  const lead = Math.min(350, segmentMs * 0.1);
+  const boundary = Math.max(250, segmentMs - lead);
+  // A partial advance (some core renditions held) must retry
+  // quickly at first: waiting a full segment period here is what
+  // turned a one-track hiccup into a 7-12s freeze for that
+  // rendition, then a +2/+3 jump, even though its segment copy had
+  // long landed. But an unbounded 500ms retry is its own failure:
+  // a persistently held track kept the loop at ~2 cycles/s forever
+  // (measured ~7.5 source playlist requests/s for one 5-track
+  // stream) without making the held track arrive any sooner. Two
+  // fast retries cover copy/fetch landing; after that, back off
+  // geometrically to the boundary schedule.
+  if (partial) {
+    if (partialStreak <= 2) return 500;
+    return Math.min(boundary, 500 * 2 ** (partialStreak - 2));
   }
+  if (changed && advanced === false) return 350;
+  if (changed) return boundary;
   // Unchanged: the origin has not listed a new segment yet (its
-  // playlist may be CDN-cached in batches). Retry fast and keep
-  // the cap low so detection lag stays under a second; the old
-  // 1.4-1.9s cap added seconds after a batch finally landed.
-  const retry = 350 * 2 ** Math.min(Math.max(unchangedStreak - 1, 0), 1);
-  return Math.min(retry, 700);
+  // playlist updates in batches: measured per-track update gaps
+  // 1.9-5.7s at 3.84s segments). Retry fast at first so detection
+  // lag stays small, then back off to a quarter segment period;
+  // hammering every 350-700ms for a whole batch gap multiplies
+  // source requests without advancing detection by more than the
+  // cap difference.
+  const retry = 350 * 2 ** Math.max(unchangedStreak - 1, 0);
+  return Math.min(retry, Math.max(700, segmentMs / 4));
 }
 
 // Failure backoff, capped at one segment period once the session is
@@ -68,7 +78,7 @@ export async function pollSession({
   // A slow rendition's playlist is reused after this grace instead of
   // holding the whole publish cycle: at 2500ms one slow track added
   // up to 2.5s to every viewer's latency.
-  playlistTimeoutMs = 800, periodMs = null, now = Date.now,
+  playlistTimeoutMs = null, periodMs = null, now = Date.now,
 }) {
   const master = await readPlaylist(source, signal);
   const tracks = session.discover(master, source);
@@ -76,6 +86,7 @@ export async function pollSession({
     { last: null, pending: null, pendingSince: 0, fetchId: 0, acceptedId: 0 }]));
   let failures = 0;
   let unchangedStreak = 0;
+  let partialStreak = 0;
   // An ended (VOD) source never changes: once the session marks it
   // static, reuse the fetched playlists instead of re-downloading
   // thousands of segment lines per track every cycle. The virtual
@@ -85,11 +96,22 @@ export async function pollSession({
   let staticAt = 0;
   let nextAt = now();
 
+  // Source playlist fetches measured 0.34-0.92s for one track; the
+  // old fixed 800ms deadline routinely reused a stale playlist for
+  // a track whose fetch was about to land, marking the cycle
+  // partial and feeding the fast-retry loop. Derive the deadline
+  // from the segment duration: ~0.35 periods, bounded.
+  const effectivePlaylistTimeoutMs = () => playlistTimeoutMs ??
+    (session.refDuration
+      ? Math.min(1500, Math.max(800, session.refDuration * 350))
+      : 800);
+
   async function fetchTrack(track) {
+    const timeoutMs = effectivePlaylistTimeoutMs();
     const entry = state.get(track);
     if (!entry.pending ||
         (entry.last !== null &&
-         now() - entry.pendingSince > Math.max(playlistTimeoutMs * 2, 1200))) {
+         now() - entry.pendingSince > Math.max(timeoutMs * 2, 1200))) {
       // Superseding at the 800ms deadline spawned a duplicate
       // origin fetch every retry cycle while the first was still
       // running (5s transport timeout): under origin slowness the
@@ -132,7 +154,7 @@ export async function pollSession({
           new Promise((_, reject) => {
             timer = setTimeout(
               () => reject(new Error('Playlist fetch timeout')),
-              playlistTimeoutMs * 4);
+              timeoutMs * 4);
             timer.unref?.();
           }),
         ]);
@@ -142,7 +164,7 @@ export async function pollSession({
     try {
       return await Promise.race([
         entry.pending.catch(error => { onError({ track, error, failures: failures + 1 }); return entry.last; }),
-        new Promise(resolve => { timer = setTimeout(() => resolve(entry.last), playlistTimeoutMs); }),
+        new Promise(resolve => { timer = setTimeout(() => resolve(entry.last), timeoutMs); }),
       ]);
     } finally { clearTimeout(timer); }
   }
@@ -152,23 +174,27 @@ export async function pollSession({
     let changed = false;
     try {
       let entries;
+      const activeTracks = tracks.filter(track =>
+        !session.disabledTracks?.has(track));
       if (staticEntries && session.staticSource &&
           now() - staticAt < 600000) {
         entries = staticEntries;
       } else {
-        const results = await Promise.allSettled(tracks.map(fetchTrack));
+        // Tracks proven duplicate (same audio under another label)
+        // are never fetched again once the session disables them.
+        const results = await Promise.allSettled(activeTracks.map(fetchTrack));
         if (signal?.aborted) break;
         entries = [];
         results.forEach((result, index) => {
-          if (result.status === 'fulfilled') entries.push([tracks[index], result.value]);
-          else onError({ track: tracks[index], error: result.reason, failures: failures + 1 });
+          if (result.status === 'fulfilled') entries.push([activeTracks[index], result.value]);
+          else onError({ track: activeTracks[index], error: result.reason, failures: failures + 1 });
         });
         if (!entries.length) throw results[0].reason;
       }
       changed = await session.updateAll(entries);
       // staticSource is only known after the first updateAll parses
       // the ended playlists, so cache for reuse here, not at fetch.
-      if (session.staticSource && entries.length === tracks.length) {
+      if (session.staticSource && entries.length === activeTracks.length) {
         staticEntries = entries;
         staticAt = now();
       }
@@ -176,6 +202,7 @@ export async function pollSession({
       const info = session.lastPublishInfo;
       unchangedStreak = changed && info?.advanced && !info?.partial
         ? 0 : unchangedStreak + 1;
+      partialStreak = info?.partial ? partialStreak + 1 : 0;
       onCycle({ changed, tracks: entries.map(([track]) => track) });
     } catch (error) {
       if (signal?.aborted) break;
@@ -185,7 +212,7 @@ export async function pollSession({
     const segmentMs = session.refDuration ? session.refDuration * 1000 : null;
     const info = session.lastPublishInfo;
     const period = periodMs ?? nextPollDelayMs(
-      { changed, segmentMs, unchangedStreak,
+      { changed, segmentMs, unchangedStreak, partialStreak,
         advanced: info ? info.advanced : null,
         partial: Boolean(info?.partial) });
     // Failure backoff is capped at one segment period once the

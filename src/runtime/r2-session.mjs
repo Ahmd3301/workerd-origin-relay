@@ -1,6 +1,5 @@
 import { S3Client } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
-import { Readable } from 'node:stream';
 import { R2Storage } from '../storage/r2.mjs';
 import { PlaylistSession } from '../relay/session.mjs';
 import { pollSession } from '../relay/poll.mjs';
@@ -16,8 +15,13 @@ async function readObject(url, signal, headers, fetchImpl) {
   const header = response.headers.get('content-length');
   const length = header === null ? NaN : Number(header);
   const contentType = response.headers.get('content-type')?.split(';')[0];
-  if (Number.isSafeInteger(length) && length >= 0 && response.body) {
-    return { body: Readable.fromWeb(response.body), length, contentType };
+  // Always buffer (bounded): the storage layer inspects the media
+  // itself (duplicate-audio fingerprint, real frame rate) before the
+  // sole master is written, which a streamed body cannot do. Segment
+  // sizes here are a few MB and copy concurrency is formula-bounded,
+  // so peak memory stays a small fraction of the runner.
+  if (Number.isSafeInteger(length) && length > 32 * 1024 * 1024) {
+    throw new Error('Source object exceeds buffer limit');
   }
   const reader = response.body?.getReader();
   if (!reader) throw new Error('Source has no body');

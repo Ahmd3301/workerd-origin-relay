@@ -90,7 +90,7 @@ test('sole master is complete at start and BANDWIDTH stays frozen for 3 hours', 
     assert.match(soleMaster, new RegExp(`track-${track}\.m3u8`), `track-${track} announced`);
   }
   assert.match(soleMaster, /TYPE=SUBTITLES[^\n]*DEFAULT=NO/);
-  assert.doesNotMatch(soleMaster, /mp4a\.40\.5/, 'CODECS corrected in sole master');
+  assert.match(soleMaster, /mp4a\.40\.5/, 'HE-AAC declaration preserved, not rewritten to AAC-LC');
   const bandwidths = [...soleMaster.matchAll(/(?:^|[:,])BANDWIDTH=(\d+)/gm)]
     .map(m => Number(m[1]));
   assert.equal(bandwidths.length, 3);

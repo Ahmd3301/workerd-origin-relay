@@ -198,14 +198,14 @@ test('sanitizeSelection drops repeats, renumbers contiguously, marks discontinui
   assert.equal(gap[1].discontinuity, true);
 });
 
-test('CODECS corrected to AAC-LC and BANDWIDTH covers measured peak + audio + 15%', async () => {
+test('CODECS HE-AAC declaration preserved and BANDWIDTH covers measured peak + audio + 15%', async () => {
   const storage = fakeStorage();
   const nowRef = { now: 1_000_000 };
   const session = makeSession(storage, nowRef);
   await session.updateAll(cycleEntries(100));
   const master = storage.objects.get('hls-test/test/master.m3u8');
-  assert.doesNotMatch(master, /mp4a\.40\.5/);
-  assert.match(master, /mp4a\.40\.2/);
+  assert.match(master, /mp4a\.40\.5/);
+  assert.doesNotMatch(master, /mp4a\.40\.2/);
   const bandwidths = [...master.matchAll(/(?:^|[:,])BANDWIDTH=(\d+)/gm)].map(m => Number(m[1]));
   // 720p measured peak 2,460,000*8/3.84 = 5,125,000; audio peak
   // 67,000*8/3.84 = 139,583; (5,125,000+139,583)*1.15 = 6,054,271

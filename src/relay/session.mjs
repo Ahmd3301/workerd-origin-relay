@@ -133,10 +133,22 @@ export function bandwidthFloor(attrs) {
 export function correctedBandwidth(attrs, publisher, audioPeak) {
   const declared = Number(attrs.BANDWIDTH) || 0;
   if (!publisher || !(publisher.peakBitrate > 0)) return declared;
-  const measured = Math.ceil(
-    (publisher.peakBitrate + (audioPeak || 0)) * BANDWIDTH_HEADROOM / 10000) * 10000;
+  const measuredTotal = publisher.peakBitrate + (audioPeak || 0);
+  const measured = Math.ceil(measuredTotal * BANDWIDTH_HEADROOM / 10000) * 10000;
   if (publisher.sampleCount >= BANDWIDTH_MIN_SAMPLES) {
-    return Math.max(measured, bandwidthFloor(attrs));
+    // The sole master is frozen from the first window, so a quiet
+    // first window must not understate the peak a later segment
+    // reaches (field report: 720p published 4.43M from the first
+    // window, later segments measured 5.18M; the origin had declared
+    // 4.596M). When the declaration is in the same range as the
+    // measurement (within 1.5x), it is the encoder's nominal rate
+    // and floors the value with extra headroom for peak overshoot.
+    // A declaration far above the measurement (Madrid: 7.94M vs
+    // 3.79M measured) is the inflated kind and stays ignored.
+    const declaredGuard = declared > measuredTotal &&
+        declared <= measuredTotal * 1.5
+      ? Math.ceil(declared * 1.2 / 10000) * 10000 : 0;
+    return Math.max(measured, declaredGuard, bandwidthFloor(attrs));
   }
   if (publisher.sampleCount >= BANDWIDTH_RAISE_MIN_SAMPLES && measured > declared) {
     return measured;
@@ -147,10 +159,18 @@ export function correctedBandwidth(attrs, publisher, audioPeak) {
 // AVERAGE-BANDWIDTH from the same actual samples (mean segment
 // bitrate + audio mean), so ABR has a measured average beside the
 // measured peak instead of only the origin's declaration.
-export function averageBandwidth(publisher, audioAverage) {
+export function averageBandwidth(attrs, publisher, audioAverage) {
   if (!publisher || publisher.sampleCount < BANDWIDTH_MIN_SAMPLES ||
       !(publisher.averageBitrate > 0)) return 0;
-  return Math.ceil((publisher.averageBitrate + (audioAverage || 0)) / 10000) * 10000;
+  const measuredTotal = publisher.averageBitrate + (audioAverage || 0);
+  // Same first-window quiet-stretch guard as BANDWIDTH: field report
+  // average published 3.33M against a later measured 4.56M, while
+  // the origin declaration (4.596M) sat between them. A declaration
+  // within 1.5x of the measured average floors it at 90% of nominal.
+  const declared = Number(attrs?.BANDWIDTH) || 0;
+  const declaredGuard = declared > measuredTotal &&
+      declared <= measuredTotal * 1.5 ? declared * 0.9 : 0;
+  return Math.ceil(Math.max(measuredTotal, declaredGuard) / 10000) * 10000;
 }
 
 // Drop repeated segment URIs from one origin playlist before any
@@ -220,7 +240,7 @@ function calibrateTimes(media, times) {
 export class PlaylistSession {
   constructor({ baseKey, storage, capacity, now = Date.now,
     retentionSeconds, collectIntervalMs = 30000, startOffsetSeconds = null,
-    copyDeadlineMs = 700, prefetchSegments = 1,
+    copyDeadlineMs = null, prefetchSegments = 1,
     subtitleDecisionMs = 8000, virtualLive = null, virtualStartMs = null }) {
     if (!Number.isFinite(subtitleDecisionMs) || subtitleDecisionMs < 0) {
       throw new Error('Invalid subtitle decision interval');
@@ -263,6 +283,12 @@ export class PlaylistSession {
     // may delay the others; prefetchSegments copies the next segment
     // during the current segment's period so its copy latency leaves
     // the publish critical path.
+    // Null = derive from the source segment duration at publish
+    // time (see effectiveCopyDeadlineMs). A fixed 700ms deadline was
+    // shorter than a large segment's fetch+PUT on this origin, so
+    // the slowest rendition was held almost every cycle, the others
+    // published ahead, edges diverged, and the poll loop retried at
+    // 500ms forever (measured ~7.5 source playlist requests/s/stream).
     this.copyDeadlineMs = copyDeadlineMs;
     this.prefetchSegments = prefetchSegments;
     // Virtual live (VOD-as-live): an ended source is played from its
@@ -308,8 +334,44 @@ export class PlaylistSession {
       partial: false, heldCore: 0, candidateEnd: null,
       publishedEnd: null };
     this.collecting = null;
+    // Audio renditions proven duplicate by content fingerprint are
+    // dropped from the sole master and never fetched/copied again:
+    // announcing a second language that carries the first language's
+    // audio is a false manifest, and copying it wastes source
+    // requests and R2 operations for the whole stream.
+    this.disabledTracks = new Set();
     this.closed = false;
     this.cleaning = null;
+  }
+
+  effectiveCopyDeadlineMs(refDuration) {
+    if (this.copyDeadlineMs !== null) return this.copyDeadlineMs;
+    if (!Number.isFinite(refDuration) || refDuration <= 0) return 700;
+    // Half a segment period: long enough for one segment fetch+PUT,
+    // short enough that a hung copy still cannot freeze a whole
+    // segment period. Bounded for very short/long segment sources.
+    return Math.min(2000, Math.max(700, refDuration * 500));
+  }
+
+  // Fresh = its source edge is within 1.5 segment durations of the
+  // freshest core edge. Measured on the new origin (70s, audio vs
+  // video): edges stay within one segment, update times offset by
+  // up to ~2s, per-track update gaps 1.9-5.7s, occasional +2 jumps
+  // and a stale-edge regression. So a track 2+ segments behind is
+  // stale (CDN edge / reused playlist), while a track within 1.5
+  // segments is the origin's normal offset and must set the publish
+  // edge: the old test ("offers a segment beyond the published
+  // edge") excluded a behind-but-advancing track once the others
+  // had published past it, and it could never catch the moving
+  // published edge again (published audio 7-15s behind video while
+  // the source edges were within one segment). Lag-based freshness
+  // readmits it the cycle its edge returns within allowance, and
+  // the common edge then realigns every rendition.
+  freshEnds(entries, lagAllowance) {
+    if (!entries.length) return [];
+    const freshest = Math.max(...entries.map(entry => entry.end));
+    return entries.filter(entry => entry.end >= freshest - lagAllowance)
+      .map(entry => entry.end);
   }
 
   discover(text, url) {
@@ -380,6 +442,7 @@ export class PlaylistSession {
     const endBefore = this.publishedEndSequence;
     const parsed = [];
     for (const [source, text] of entries) {
+      if (this.disabledTracks.has(source)) continue;
       const track = this.tracks.get(source);
       if (!track) throw new Error('Unknown track');
       const media = sanitizeMedia(parseMedia(text, source));
@@ -437,17 +500,15 @@ export class PlaylistSession {
       // timeline. Preserve them instead of renumbering each track from
       // its own arrival, and cut every window to the same range.
       const core = parsed.filter(({ track }) => track.kind !== 'subtitles');
-      const coreEnds = (core.length ? core : parsed)
-        .map(({ media }) => media.segments.at(-1).sequence);
-      const maxEnd = Math.max(...coreEnds);
-      // The publish edge is the slowest core track that actually
-      // offers a segment beyond the published edge. A stale track
-      // (end at or behind the published edge) is excluded instead
-      // of holding every rendition; see the timed branch.
-      const advancingEnds = coreEnds.filter(end =>
-        this.publishedEndSequence === null ||
-        end + this.sequenceOffset > this.publishedEndSequence);
-      const commonEnd = Math.min(...(advancingEnds.length ? advancingEnds : coreEnds));
+      const coreList = core.length ? core : parsed;
+      const coreEnds = coreList.map(({ media }) => media.segments.at(-1).sequence);
+      // Publish edge = slowest FRESH core track (see freshEnds): a
+      // consistently-behind but advancing track sets the edge so no
+      // rendition publishes ahead of it; a truly stale track is
+      // excluded instead of holding every rendition.
+      const fresh = this.freshEnds(coreList.map(({ track, media }) =>
+        ({ source: track.source, end: media.segments.at(-1).sequence })), 1.5);
+      const commonEnd = Math.min(...(fresh.length ? fresh : coreEnds));
       const commonStart = commonEnd - capacity + 1;
       selections = parsed.map(({ media }) => media.segments.filter(segment =>
         segment.sequence >= commonStart && segment.sequence <= commonEnd));
@@ -494,17 +555,20 @@ export class PlaylistSession {
       // running a segment behind the video used to delay every
       // rendition by that segment. It is cut to the common window
       // below and simply publishes fewer segments until it catches up.
-      let timedEnds = alignedTimes
+      let timedEntries = alignedTimes
         .map((times, index) => times === null ||
             parsed[index].track.kind === 'subtitles' ? null
-          : times.at(-1) + parsed[index].media.segments.at(-1).duration)
-        .filter(end => end !== null);
-      if (!timedEnds.length) {
-        timedEnds = alignedTimes
+          : { source: parsed[index].track.source,
+              end: times.at(-1) + parsed[index].media.segments.at(-1).duration })
+        .filter(entry => entry !== null);
+      if (!timedEntries.length) {
+        timedEntries = alignedTimes
           .map((times, index) => times === null ? null
-            : times.at(-1) + parsed[index].media.segments.at(-1).duration)
-          .filter(end => end !== null);
+            : { source: parsed[index].track.source,
+                end: times.at(-1) + parsed[index].media.segments.at(-1).duration })
+          .filter(entry => entry !== null);
       }
+      const timedEnds = timedEntries.map(entry => entry.end);
       // The publish edge is the slowest FRESH core track, not the
       // slowest track overall. min(all ends) was the root mechanism
       // of the field failure: one stale playlist (CDN edge a few
@@ -523,10 +587,8 @@ export class PlaylistSession {
       // hold the edge for extra cycles, too narrow excluded a
       // normally-behind video track forever once it had been the
       // freshest during the other track's stall.
-      const advancingEnds = timedEnds.filter(end =>
-        this.publishedEndTime === null ||
-        end > this.publishedEndTime + refDuration * 0.6);
-      const commonEnd = Math.min(...(advancingEnds.length ? advancingEnds : timedEnds));
+      const fresh = this.freshEnds(timedEntries, refDuration * 1.5);
+      const commonEnd = Math.min(...(fresh.length ? fresh : timedEnds));
       const commonStart = commonEnd - capacity * refDuration;
       // timelineOrigin is stable for the session. It used to reset
       // to null when the edge moved before it, renumbering the whole
@@ -775,8 +837,18 @@ export class PlaylistSession {
     // edge the window length is rewind/stall-recovery buffer, not
     // latency, and shrinking it would only hurt ABR switches and
     // players that ignore EXT-X-START.
-    const commonTarget = Math.ceil(Math.max(refDuration,
-      ...parsed.flatMap(({ media }) => media.segments.map(s => s.duration))));
+    // TARGETDURATION from the segments actually published on core
+    // tracks only: including every origin segment of every track
+    // (subtitles, unselected tail) let one long origin segment push
+    // the published target to 5 while every published segment was
+    // 3.84s, making players poll a second late (field report A=5,
+    // B=4 for identical segment durations).
+    const publishedDurations = selections
+      .filter((selected, i) => selected.length && publishable[i] &&
+        parsed[i].track.kind !== 'subtitles')
+      .flatMap(selected => selected.map(s => s.duration));
+    const commonTarget = Math.ceil(Math.max(
+      ...(publishedDurations.length ? publishedDurations : [refDuration])));
     const windowDurations = selections
       .filter((selected, i) => selected.length && publishable[i] &&
         parsed[i].track.kind !== 'subtitles')
@@ -802,12 +874,22 @@ export class PlaylistSession {
       if (!publishable[index]) return { status: 'held', index };
       const selected = selections[index];
       const firstIndex = media.segments.findIndex(s => s.uri === selected[0].uri);
-      const discontinuitySequence = media.discontinuitySequence +
+      // Normalize the origin's discontinuity counter to this
+      // session: origins publish values like 881941 with no
+      // discontinuity in the window, which is legal but meaningless
+      // to players and differs per rendition. The first origin value
+      // seen per track becomes its base; only discontinuities after
+      // that (dropped before the window, or inside it) count, so the
+      // published sequence starts at 0 and stays monotonic.
+      if (track.dsBase === undefined) track.dsBase = media.discontinuitySequence;
+      const discontinuitySequence = Math.max(0,
+        media.discontinuitySequence - track.dsBase) +
         media.segments.slice(0, Math.max(0, firstIndex)).filter(s => s.discontinuity).length;
       const promise = track.publisher.prepare(media, selected,
         { discontinuitySequence, start, targetDuration: commonTarget });
       promise.catch(() => {}); // a held prepare must not reject unhandled
-      if (!(this.copyDeadlineMs > 0)) {
+      const deadlineMs = this.effectiveCopyDeadlineMs(refDuration);
+      if (!(deadlineMs > 0)) {
         try { return { status: 'fulfilled', index, value: await promise }; }
         catch (reason) { return { status: 'rejected', index, reason }; }
       }
@@ -818,7 +900,7 @@ export class PlaylistSession {
             reason => ({ status: 'rejected', index, reason })),
           new Promise(resolve => {
             timer = setTimeout(
-              () => resolve({ status: 'timeout', index }), this.copyDeadlineMs);
+              () => resolve({ status: 'timeout', index }), deadlineMs);
             timer.unref?.();
           }),
         ]);
@@ -888,11 +970,18 @@ export class PlaylistSession {
             this.stats.maxPublishGapMs = Math.max(this.stats.maxPublishGapMs, gapMs);
             const frozenExcess = gapMs / 1000 - refDuration;
             if (frozenExcess > refDuration / 4) {
+              // Cap the joiner extra at one segment: the old two-
+              // segment cap put joiners up to ~12.2s behind the edge
+              // at 3.84s segments for a transient source batch, and
+              // the quarter-segment decay kept them there for many
+              // cycles. One segment of extra plus the base offset
+              // covers the measured source update jitter (gaps to
+              // 5.7s) without paying it as permanent latency.
               this.startExtraSeconds = Math.max(this.startExtraSeconds,
-                Math.min(frozenExcess, refDuration * 2));
+                Math.min(frozenExcess, refDuration));
             } else {
               this.startExtraSeconds = Math.max(0,
-                this.startExtraSeconds - refDuration / 4);
+                this.startExtraSeconds - refDuration / 2);
             }
           }
           this.lastAdvanceAt = nowMs;
@@ -1121,8 +1210,33 @@ export class PlaylistSession {
     const liveAudioGroups = new Set();
     const renditions = [];
     const liveSubtitleGroups = new Set();
+    // Duplicate audio detection by content: compare each audio
+    // rendition's segment fingerprints (same published sequences)
+    // against the renditions already kept in its group. All common
+    // segments identical over at least 4 segments = same audio under
+    // another language label; drop it from the sole master and stop
+    // fetching/copying it. Distinct audio (or no fingerprint, e.g.
+    // CMAF) is always kept.
+    const keptAudioByGroup = new Map();
     for (const rendition of this.master.renditions) {
       const attrs = { ...rendition.attrs };
+      if (attrs.TYPE === 'AUDIO' && rendition.uri) {
+        const publisher = trackFor(rendition.uri)?.publisher;
+        const kept = keptAudioByGroup.get(attrs['GROUP-ID']) ?? [];
+        const duplicate = publisher && kept.some(other => {
+          const common = [...publisher.audioFingerprints.keys()]
+            .filter(seq => other.audioFingerprints.has(seq));
+          return common.length >= 4 && common.every(seq =>
+            publisher.audioFingerprints.get(seq) ===
+              other.audioFingerprints.get(seq));
+        });
+        if (duplicate) {
+          this.disabledTracks.add(rendition.uri);
+          continue;
+        }
+        if (publisher) kept.push(publisher);
+        keptAudioByGroup.set(attrs['GROUP-ID'], kept);
+      }
       if (attrs.TYPE === 'AUDIO') liveAudioGroups.add(attrs['GROUP-ID']);
       if (attrs.TYPE === 'SUBTITLES') {
         const track = rendition.uri ? trackFor(rendition.uri) : null;
@@ -1145,13 +1259,23 @@ export class PlaylistSession {
       const audioPeak = attrs.AUDIO ? (audioPeakByGroup.get(attrs.AUDIO) ?? 0) : 0;
       const corrected = correctedBandwidth(attrs, publisher, audioPeak);
       if (corrected > 0) attrs.BANDWIDTH = String(corrected);
-      const average = averageBandwidth(publisher,
+      const average = averageBandwidth(attrs, publisher,
         attrs.AUDIO ? (audioAverageByGroup.get(attrs.AUDIO) ?? 0) : 0);
       if (average > 0) attrs['AVERAGE-BANDWIDTH'] = String(average);
       else delete attrs['AVERAGE-BANDWIDTH'];
-      const audioAverage = attrs.AUDIO ? (audioAverageByGroup.get(attrs.AUDIO) ?? 0) : 0;
-      if (attrs.CODECS && audioAverage > 80000) {
-        attrs.CODECS = attrs.CODECS.replace(/mp4a\.40\.5(?![0-9])/g, 'mp4a.40.2');
+      // CODECS is preserved from the origin declaration. The old
+      // code rewrote mp4a.40.5 (HE-AAC) to mp4a.40.2 (AAC-LC)
+      // whenever measured audio exceeded 80kbps, on the theory that
+      // high-bitrate audio must be LC; ffprobe of the actual
+      // segments proved HE-AAC at ~140kbps, so the rewrite made the
+      // manifest lie about the codec (field report). Bitrate cannot
+      // identify an AAC profile; the origin declaration can.
+      // FRAME-RATE measured from the copied segments when the origin
+      // omits it: a 25fps rendition beside 50fps renditions (field
+      // report) is then declared truthfully so players choose and
+      // switch knowingly instead of discovering judder.
+      if (!attrs['FRAME-RATE'] && publisher?.frameRate) {
+        attrs['FRAME-RATE'] = String(Math.round(publisher.frameRate * 1000) / 1000);
       }
       return { attrs, uri: variant.uri };
     });

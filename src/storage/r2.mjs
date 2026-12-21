@@ -1,4 +1,5 @@
 import { PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command, DeleteObjectsCommand } from '@aws-sdk/client-s3';
+import { inspectSegment } from '../hls/inspect.mjs';
 
 // The caller supplies the object-store client and the source reader.
 export class R2Storage {
@@ -63,7 +64,12 @@ export class R2Storage {
     // Byte count lets the engine measure real segment bitrates and
     // correct the master's BANDWIDTH/CODECS instead of copying the
     // origin's understated declarations.
-    return { uri: this.publicUrl(key), bytes: length };
+    // Media inspection for the manifest: duplicate-audio fingerprint
+    // and real frame count, measured from the copied bytes. Never
+    // throws into the copy path; non-TS media simply has none.
+    let inspect = null;
+    try { inspect = Buffer.isBuffer(body) ? inspectSegment(body) : null; } catch { inspect = null; }
+    return { uri: this.publicUrl(key), bytes: length, inspect };
   }
 
   async publish(key, text) {
@@ -77,14 +83,17 @@ export class R2Storage {
       Bucket: this.bucket, Key: key, Body: text,
       ContentType: 'application/vnd.apple.mpegurl',
       // Media playlists are rewritten every few seconds as the live
-      // window advances, so the origin asks shared caches not to store
-      // them; the domain cache rule gives them a 2-second edge TTL.
+      // window advances. The settled domain rule caches them for
+      // 2 seconds; the origin header now says the same instead of
+      // no-store, which contradicted the edge behaviour (HIT/
+      // EXPIRED/REVALIDATED on a no-store object, ~0.25s origin
+      // round trip on every revalidation in the field report).
       // The master is written exactly once at the start of a session
       // and is immutable for the whole stream, so it carries the same
       // 3-hour TTL as the domain cache rule for master.m3u8. A restart
       // uses a new session prefix and therefore a new master URL, so
       // the long TTL can never serve a previous session's master.
-      CacheControl: master ? 'public, max-age=10800' : 'no-store',
+      CacheControl: master ? 'public, max-age=10800' : 'public, max-age=2',
     }), master ? 'master' : 'playlist');
   }
 
