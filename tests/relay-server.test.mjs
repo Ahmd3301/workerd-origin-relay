@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRelayServer } from '../scripts/relay-server.mjs';
+import { createRelayServer, createDesiredStatePoller } from '../scripts/relay-server.mjs';
 
 const KEY = 'k'.repeat(40);
 
@@ -13,7 +13,7 @@ async function withServer(options, run) {
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
-  try { await run(base); } finally { await new Promise((resolve) => server.close(resolve)); }
+  try { await run(base, server); } finally { await new Promise((resolve) => server.close(resolve)); }
 }
 
 test('relay contract: health, auth, allowlist and Origin forwarding', async () => {
@@ -243,5 +243,53 @@ test('hls usage: stream start/name/requests survive ensure, reset on replace, de
     // as stopped forever); session totals keep its counters.
     assert.deepEqual(snap.streams, []);
     assert.ok(snap.counters.engine.playlists >= 2);
+  });
+});
+
+test('desired-state review: engine starts missing, stops orphans, failure keeps sessions', async () => {
+  const starts = []; const stops = [];
+  const startHls = async ({ id }) => {
+    starts.push(id);
+    return { masterUrl: `https://cdn.example.test/hls/${id}/master.m3u8`, ready: true,
+      done: new Promise(() => {}), stop() { stops.push(id); } };
+  };
+  await withServer({ hlsConfigured: true, startHls }, async (base, server) => {
+    const mk = (id) => ({ id, name: id, u: `https://source.example.test/${id}.m3u8`, o: '' });
+    let out = await server.reconcileDesired([mk('a1'), mk('b2')]);
+    assert.deepEqual(starts, ['a1', 'b2']);
+    assert.deepEqual(out.stopped, []);
+    // b2 switched off in the bot, c3 added: orphan stopped, missing started.
+    out = await server.reconcileDesired([mk('a1'), mk('c3')]);
+    assert.deepEqual(out.stopped, ['b2']);
+    assert.deepEqual(stops, ['b2']);
+    assert.deepEqual(starts, ['a1', 'b2', 'c3']);
+    assert.deepEqual(server.hlsSessionViews().map((x) => x.id).sort(), ['a1', 'c3']);
+
+    // Poller: bot unreachable -> pollOnce rejects, nothing reconciled/stopped.
+    const poller = createDesiredStatePoller({
+      callbackUrl: 'https://bot.example.test/internal/github-relay',
+      callbackSecret: 'cb', runId: '99',
+      reconcile: server.reconcileDesired, sessionViews: server.hlsSessionViews,
+      fetchImpl: async () => { throw new Error('network down'); },
+    });
+    await assert.rejects(() => poller.pollOnce());
+    assert.deepEqual(server.hlsSessionViews().map((x) => x.id).sort(), ['a1', 'c3']);
+
+    // Poller happy path posts run id + sessions to the desired endpoint.
+    let seenUrl = ''; let seenBody = null;
+    const poller2 = createDesiredStatePoller({
+      callbackUrl: 'https://bot.example.test/internal/github-relay',
+      callbackSecret: 'cb', runId: '99',
+      reconcile: server.reconcileDesired, sessionViews: server.hlsSessionViews,
+      fetchImpl: async (url, init) => {
+        seenUrl = String(url); seenBody = JSON.parse(init.body);
+        return Response.json({ sessions: [mk('a1')], pollAfterSec: 20 });
+      },
+    });
+    await poller2.pollOnce();
+    assert.equal(seenUrl, 'https://bot.example.test/internal/github-desired');
+    assert.equal(seenBody.run_id, '99');
+    assert.deepEqual(seenBody.sessions.map((x) => x.id).sort(), ['a1', 'c3']);
+    assert.deepEqual(server.hlsSessionViews().map((x) => x.id), ['a1']);
   });
 });

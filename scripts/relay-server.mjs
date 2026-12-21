@@ -314,20 +314,18 @@ export function createRelayServer({
     };
   }
 
-  async function handleHlsStart(req, res) {
-    if (!hlsConfigured) return sendJson(res, 503, { error: 'hls_not_configured' });
-    let body;
-    try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'invalid_json' }); }
+  async function startOrKeepHls(body) {
+    if (!hlsConfigured) return { status: 503, body: { error: 'hls_not_configured' } };
     const id = body.id === undefined ? 'default' : body.id;
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
-      return sendJson(res, 400, { error: 'invalid_hls_id' });
+      return { status: 400, body: { error: 'invalid_hls_id' } };
     }
     const target = allowedHttpsUrl(body.u);
     const origin = parseOrigin(body.o);
-    if (!target || origin === undefined) return sendJson(res, 400, { error: 'invalid_hls_target' });
+    if (!target || origin === undefined) return { status: 400, body: { error: 'invalid_hls_target' } };
     const capacity = body.capacity === undefined ? undefined : Number(body.capacity);
     if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 60)) {
-      return sendJson(res, 400, { error: 'invalid_capacity' });
+      return { status: 400, body: { error: 'invalid_capacity' } };
     }
     // Virtual live (VOD-as-live): the bot sends Ahmed's window choice
     // as capacity, his virtual-live choice, and the vliveStart epoch
@@ -347,17 +345,17 @@ export function createRelayServer({
     if (existing && existing.sessionKey === sessionKey && existing.state !== 'error') {
       if (name) existing.name = name;
       usage.streamSeen(id, { name: existing.name, state: hlsStatus(existing) });
-      return sendJson(res, 200, hlsView(id, existing));
+      return { status: 200, body: hlsView(id, existing) };
     }
     if (existing && existing.sessionKey === sessionKey && existing.state === 'error') {
       const failure = hlsFailures.get(id);
       if (failure && failure.sessionKey === sessionKey && now() < failure.retryAtMs) {
         if (name) existing.name = name;
-        return sendJson(res, 200, hlsView(id, existing));
+        return { status: 200, body: hlsView(id, existing) };
       }
     }
     if (!existing && hlsSessions.size >= maxHlsSessions) {
-      return sendJson(res, 429, { error: 'hls_session_limit', limit: maxHlsSessions });
+      return { status: 429, body: { error: 'hls_session_limit', limit: maxHlsSessions } };
     }
     if (existing) {
       hlsSessions.delete(id);
@@ -408,7 +406,7 @@ export function createRelayServer({
           }
         },
       );
-      return sendJson(res, 202, hlsView(id, entry));
+      return { status: 202, body: hlsView(id, entry) };
     } catch (error) {
       // Keep the failure as an error entry so the backoff above can
       // hold off blind restarts and DELETE can clear it like any
@@ -420,8 +418,40 @@ export function createRelayServer({
         session: { masterUrl: null, ready: false, done: Promise.resolve(), stop() {} },
       });
       usage.streamStop(id, 'error');
-      return sendJson(res, 502, { error: 'hls_start_failed', detail: error.message });
+      return { status: 502, body: { error: 'hls_start_failed', detail: error.message } };
     }
+  }
+
+  async function handleHlsStart(req, res) {
+    let body;
+    try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { error: 'invalid_json' }); }
+    const out = await startOrKeepHls(body);
+    return sendJson(res, out.status, out.body);
+  }
+
+  async function stopHlsById(id) {
+    const entry = hlsSessions.get(id);
+    hlsSessions.delete(id);
+    const settled = entry ? await stopEntry(entry) : true;
+    hlsFailures.delete(id);
+    usage.streamRemove(id);
+    return settled;
+  }
+
+  // Desired-state reconcile driven by the engine itself: the bot is
+  // the source of truth for which channels should run; this process
+  // starts missing/changed sessions and stops orphans (R2 cleanup via
+  // the same stop path as DELETE). No Cloudflare cron or DO involved.
+  async function reconcileDesired(desired) {
+    if (!Array.isArray(desired)) throw new Error('desired state is not a list');
+    const wanted = new Set(desired.map((x) => String(x?.id || '')).filter(Boolean));
+    const stopped = [];
+    for (const id of [...hlsSessions.keys()]) {
+      if (!wanted.has(id)) { await stopHlsById(id); stopped.push(id); }
+    }
+    const results = [];
+    for (const item of desired) results.push(await startOrKeepHls(item));
+    return { stopped, results };
   }
 
   const server = createServer(async (req, res) => {
@@ -497,9 +527,64 @@ export function createRelayServer({
     await Promise.all(entries.map(([, entry]) => stopEntry(entry)));
     for (const [sid] of entries) usage.streamStop(sid, 'stopped');
   };
+  server.reconcileDesired = reconcileDesired;
+  server.hlsSessionViews = () => [...hlsSessions.entries()].map(([sid, entry]) => hlsView(sid, entry));
   usage.start();
   server.on('close', () => { usage.stop(); void server.stopHlsSessions(); });
   return server;
+}
+
+// Periodic desired-state review from inside the GitHub Action. The
+// bot owns the channel list; the engine asks for it, reports its
+// sessions, and reconciles. Any failure (network, stale run before
+// the ready callback lands, bot storage hiccup) keeps every session
+// running and retries with backoff -- a failed review must never
+// stop a live channel.
+export function createDesiredStatePoller({
+  callbackUrl, callbackSecret, runId, reconcile, sessionViews,
+  fetchImpl = fetch, intervalMs = 20000, maxBackoffMs = 60000,
+  setTimeoutImpl = setTimeout, clearTimeoutImpl = clearTimeout,
+} = {}) {
+  if (!callbackUrl || !callbackSecret || !reconcile) return null;
+  let desiredUrl;
+  try {
+    const u = new URL(callbackUrl);
+    u.pathname = '/internal/github-desired';
+    u.search = '';
+    desiredUrl = u.href;
+  } catch { return null; }
+  let timer = null;
+  let stopped = false;
+  let failures = 0;
+  async function pollOnce() {
+    const res = await fetchImpl(desiredUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-github-relay-secret': callbackSecret },
+      body: JSON.stringify({ run_id: String(runId || ''), sessions: sessionViews ? sessionViews() : [] }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) throw new Error(`desired-state review failed: HTTP ${res.status}`);
+    const data = await res.json();
+    if (!Array.isArray(data?.sessions)) throw new Error('desired-state review: no session list');
+    return reconcile(data.sessions);
+  }
+  function schedule(delay) {
+    if (stopped) return;
+    timer = setTimeoutImpl(async () => {
+      try { await pollOnce(); failures = 0; schedule(intervalMs); }
+      catch (error) {
+        failures += 1;
+        console.error('Desired-state review failed; sessions kept:', error.message);
+        schedule(Math.min(maxBackoffMs, intervalMs * 2 ** Math.min(failures, 3)));
+      }
+    }, delay);
+    timer?.unref?.();
+  }
+  return {
+    pollOnce,
+    start() { schedule(0); },
+    stop() { stopped = true; if (timer) clearTimeoutImpl(timer); },
+  };
 }
 
 export function hlsConfiguredFromEnv(env = process.env) {
@@ -516,6 +601,15 @@ async function main() {
   const port = Number(process.env.PORT || 8080);
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   console.log(`Relay listening on 127.0.0.1:${port}; HLS engine ${hlsConfigured ? 'enabled (POST /hls)' : 'disabled (R2 settings missing)'}`);
+  const desiredPoller = hlsConfigured ? createDesiredStatePoller({
+    callbackUrl: process.env.BOT_CALLBACK_URL,
+    callbackSecret: process.env.BOT_CALLBACK_SECRET,
+    runId: process.env.GITHUB_RUN_ID,
+    reconcile: server.reconcileDesired,
+    sessionViews: server.hlsSessionViews,
+  }) : null;
+  desiredPoller?.start();
+  if (desiredPoller) console.log('Desired-state review: engine polls the bot every 20s (no cron, no DO)');
   // Best-effort R2 cleanup on shutdown: stop every HLS session and
   // await its prefix deletion (bounded per session, in parallel, so
   // about hlsStopTimeoutMs worst case) before exiting. If the platform
@@ -527,6 +621,7 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     const hardExit = setTimeout(() => process.exit(0), 15000);
+    desiredPoller?.stop();
     await server.stopHlsSessions().catch(() => {});
     server.close(() => { clearTimeout(hardExit); process.exit(0); });
     server.closeAllConnections?.();
