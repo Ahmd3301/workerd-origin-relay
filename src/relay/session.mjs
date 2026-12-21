@@ -221,7 +221,7 @@ export class PlaylistSession {
   constructor({ baseKey, storage, capacity, now = Date.now,
     retentionSeconds, collectIntervalMs = 30000, startOffsetSeconds = null,
     copyDeadlineMs = 700, prefetchSegments = 1,
-    subtitleDecisionMs = 8000 }) {
+    subtitleDecisionMs = 8000, virtualLive = null, virtualStartMs = null }) {
     if (!Number.isFinite(subtitleDecisionMs) || subtitleDecisionMs < 0) {
       throw new Error('Invalid subtitle decision interval');
     }
@@ -265,6 +265,24 @@ export class PlaylistSession {
     // the publish critical path.
     this.copyDeadlineMs = copyDeadlineMs;
     this.prefetchSegments = prefetchSegments;
+    // Virtual live (VOD-as-live): an ended source is played from its
+    // beginning at real-time pace inside the chosen window and loops
+    // at the end instead of publishing its last segments once and
+    // dying. virtualLive === false is Ahmed's explicit "without
+    // virtual live" choice and keeps the ended behaviour; null (an
+    // older caller that never asked) still loops a long VOD, because
+    // publishing the tail of a 3273-segment asset as a 7-segment
+    // window that never advances is never what anyone chose.
+    // virtualStartMs is the bot's vliveStart epoch: position derives
+    // from it, so a relay restart resumes at the same place instead
+    // of restarting the film.
+    this.virtualLive = virtualLive;
+    this.virtualStartMs = Number.isFinite(virtualStartMs) && virtualStartMs > 0
+      ? virtualStartMs : null;
+    this.vodMode = false;
+    this.staticSource = false;
+    this.vodCache = new Map();
+    this.vodNext = new Map();
     this.publishedEndSequence = null;
     this.publishedEndTime = null;
     this.lastAdvanceAt = null;
@@ -361,6 +379,7 @@ export class PlaylistSession {
     if (!parsed.length) return false;
     for (const { track, media } of parsed) this.publisherFor(track, media);
     const capacity = Math.min(...parsed.map(({ track }) => track.publisher.window.capacity));
+    this.applyVirtualLive(parsed, capacity);
     const durations = parsed.flatMap(({ media }) => media.segments.map(s => s.duration))
       .sort((a, b) => a - b);
     const refDuration = durations[Math.floor(durations.length / 2)] || 1;
@@ -888,6 +907,18 @@ export class PlaylistSession {
       // fetch + playlist PUT, not on segment copy, which is what
       // makes one-segment-per-cycle publishing regular instead of
       // copy-latency-bound.
+      if (this.prefetchSegments > 0 && this.vodMode) {
+        // The next VOD segment is known exactly (it is the following
+        // index, wrapping at the loop point); copy it during this
+        // segment's period like live prefetch does.
+        for (const { item, index } of changedItems) {
+          const next = this.vodNext.get(parsed[index].track.source);
+          if (!next || item.selected.some(s => s.uri === next.uri)) continue;
+          parsed[index].track.publisher.copySegment(
+            { ...next, sequence: item.endSequence + 1 },
+            { priority: 0 }).catch(() => {});
+        }
+      }
       if (this.prefetchSegments > 0) {
         for (const { item, index } of changedItems) {
           const { track, media } = parsed[index];
@@ -934,6 +965,90 @@ export class PlaylistSession {
     this.collectInBackground();
     if (!this.masterPublished) await this.publishMasterOnce();
     return changed;
+  }
+
+  // Rewrite ended (VOD) playlists into a live-like sliding window:
+  // position advances with the wall clock from the beginning of the
+  // asset, the window holds exactly the chosen capacity (30 when the
+  // bot sent Ahmed's choice), and at the end it wraps to the first
+  // segment behind a discontinuity while sequence numbers and
+  // PROGRAM-DATE-TIME keep increasing. Without this the engine cut
+  // the last capacity segments of a 3273-segment VOD, published them
+  // once, never advanced, and the bot's R2 sweep deleted the static
+  // playlists ~4 minutes later, leaving a cached master pointing at
+  // 404 playlists. Segment startTimes are virtual elapsed seconds,
+  // identical across renditions, so the common alignment below keeps
+  // audio and video in sync exactly as for live.
+  applyVirtualLive(parsed, capacity) {
+    const core = parsed.filter(({ track }) => track.kind !== 'subtitles');
+    if (!core.length || !core.every(({ media }) => media.ended)) return;
+    if (this.virtualLive === false) return;
+    if (!core.some(({ media }) => media.segments.length > capacity)) return;
+    this.vodMode = true;
+    this.staticSource = true;
+    if (this.virtualStartMs === null) this.virtualStartMs = this.now();
+    const durations = core.flatMap(({ media }) =>
+      media.segments.map(s => s.duration)).sort((a, b) => a - b);
+    const refDuration = durations[Math.floor(durations.length / 2)] || 1;
+    // Offset by a full window so the first published window is
+    // complete (master BANDWIDTH is measured from it and written
+    // once) and the beginning of the asset is inside the rewind
+    // window instead of the window wrapping into the asset's tail.
+    const elapsed = Math.max(0, (this.now() - this.virtualStartMs) / 1000) +
+      (capacity - 1) * refDuration;
+    for (const entry of parsed) {
+      const { track, media } = entry;
+      if (!media.ended || media.segments.length <= 1) continue;
+      const cacheKey = `${media.segments.length}|${media.segments[0].uri}|${media.segments.at(-1).uri}`;
+      let cached = this.vodCache.get(track.source);
+      if (!cached || cached.key !== cacheKey) {
+        const starts = new Array(media.segments.length);
+        let acc = 0;
+        media.segments.forEach((segment, i) => { starts[i] = acc; acc += segment.duration; });
+        cached = { key: cacheKey, segments: media.segments, starts, total: acc };
+        this.vodCache.set(track.source, cached);
+      }
+      const { segments, starts, total } = cached;
+      if (!(total > 0)) continue;
+      const count = segments.length;
+      const loop = Math.floor(elapsed / total);
+      const pos = elapsed - loop * total;
+      let lo = 0, hi = count - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (starts[mid] <= pos) lo = mid; else hi = mid - 1;
+      }
+      const current = lo;
+      const keep = Math.min(capacity, count);
+      const windowSegments = new Array(keep);
+      // Virtual start of the current segment, then walk backwards
+      // subtracting each previous segment's own duration, wrapping
+      // into the previous loop at the asset start.
+      let cursor = elapsed - (pos - starts[current]);
+      for (let k = keep - 1; k >= 0; k--) {
+        const index = ((current - (keep - 1 - k)) % count + count) % count;
+        const segment = segments[index];
+        if (k < keep - 1) cursor -= segment.duration;
+        windowSegments[k] = {
+          ...segment,
+          sequence: 0,
+          startTime: cursor,
+          programDateTime: null,
+          discontinuity: Boolean(segment.discontinuity) || (index === 0 && k > 0),
+        };
+      }
+      const wrapsInside = current < keep - 1;
+      entry.media = {
+        ...media,
+        segments: windowSegments,
+        ended: false,
+        start: null,
+        discontinuitySequence: Math.max(0, loop - (wrapsInside ? 1 : 0)),
+      };
+      const nextIndex = (current + 1) % count;
+      this.vodNext.set(track.source, { ...segments[nextIndex],
+        discontinuity: nextIndex === 0 });
+    }
   }
 
   async updateTrack(source, text) {

@@ -76,6 +76,13 @@ export async function pollSession({
     { last: null, pending: null, pendingSince: 0, fetchId: 0, acceptedId: 0 }]));
   let failures = 0;
   let unchangedStreak = 0;
+  // An ended (VOD) source never changes: once the session marks it
+  // static, reuse the fetched playlists instead of re-downloading
+  // thousands of segment lines per track every cycle. The virtual
+  // live position advances from the wall clock inside the session.
+  // Refetch every 10 minutes in case the asset at the URL is replaced.
+  let staticEntries = null;
+  let staticAt = 0;
   let nextAt = now();
 
   async function fetchTrack(track) {
@@ -144,15 +151,27 @@ export async function pollSession({
     const cycleStart = now();
     let changed = false;
     try {
-      const results = await Promise.allSettled(tracks.map(fetchTrack));
-      if (signal?.aborted) break;
-      const entries = [];
-      results.forEach((result, index) => {
-        if (result.status === 'fulfilled') entries.push([tracks[index], result.value]);
-        else onError({ track: tracks[index], error: result.reason, failures: failures + 1 });
-      });
-      if (!entries.length) throw results[0].reason;
+      let entries;
+      if (staticEntries && session.staticSource &&
+          now() - staticAt < 600000) {
+        entries = staticEntries;
+      } else {
+        const results = await Promise.allSettled(tracks.map(fetchTrack));
+        if (signal?.aborted) break;
+        entries = [];
+        results.forEach((result, index) => {
+          if (result.status === 'fulfilled') entries.push([tracks[index], result.value]);
+          else onError({ track: tracks[index], error: result.reason, failures: failures + 1 });
+        });
+        if (!entries.length) throw results[0].reason;
+      }
       changed = await session.updateAll(entries);
+      // staticSource is only known after the first updateAll parses
+      // the ended playlists, so cache for reuse here, not at fetch.
+      if (session.staticSource && entries.length === tracks.length) {
+        staticEntries = entries;
+        staticAt = now();
+      }
       failures = 0;
       const info = session.lastPublishInfo;
       unchangedStreak = changed && info?.advanced && !info?.partial

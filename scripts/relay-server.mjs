@@ -145,7 +145,7 @@ async function readJsonBody(req) {
 // Default HLS starter: the R2 session from src/runtime, fetching the
 // source with the same Origin/Referer/User-Agent the relay would use,
 // so Origin-protected playlists and segments work through the engine.
-export async function startR2HlsSession({ source, origin, userAgent, referer, capacity, usage, playlistStore = null, playlistBase = null, env = process.env }) {
+export async function startR2HlsSession({ source, origin, userAgent, referer, capacity, virtualLive = null, virtualStartMs = null, usage, playlistStore = null, playlistBase = null, env = process.env }) {
   const { createR2Session } = await import('../src/runtime/r2-session.mjs');
   const controller = new AbortController();
   const runtime = createR2Session({
@@ -153,6 +153,8 @@ export async function startR2HlsSession({ source, origin, userAgent, referer, ca
     bucket: env.R2_BUCKET,
     publicBase: env.R2_PUBLIC_BASE,
     capacity,
+    virtualLive,
+    virtualStartMs,
     signal: controller.signal,
     headers: upstreamHeaders({ origin, userAgent, referer }),
     usage,
@@ -292,8 +294,21 @@ export function createRelayServer({
     if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 60)) {
       return sendJson(res, 400, { error: 'invalid_capacity' });
     }
+    // Virtual live (VOD-as-live): the bot sends Ahmed's window choice
+    // as capacity, his virtual-live choice, and the vliveStart epoch
+    // so position survives a relay restart. Absent virtualLive means
+    // an older caller; the engine still loops a long ended source.
+    const virtualLive = body.virtualLive === undefined ? null
+      : body.virtualLive === true;
+    const virtualStartMs = Number.isFinite(Number(body.vliveStart)) &&
+      Number(body.vliveStart) > 0 ? Number(body.vliveStart) : null;
     const existing = hlsSessions.get(id);
-    if (existing && existing.source === target.href && existing.state !== 'error') {
+    // Same source but a changed window/virtual-live choice is a new
+    // session: Ahmed editing the window in the bot must take effect
+    // on the next ensure cycle, not be ignored forever.
+    const sessionKey = JSON.stringify([target.href, capacity ?? null,
+      virtualLive, virtualStartMs]);
+    if (existing && existing.sessionKey === sessionKey && existing.state !== 'error') {
       return sendJson(res, 200, hlsView(id, existing));
     }
     if (!existing && hlsSessions.size >= maxHlsSessions) {
@@ -319,11 +334,13 @@ export function createRelayServer({
         userAgent: cleanHeaderValue(body.ua),
         referer: cleanHeaderValue(body.rf),
         capacity,
+        virtualLive,
+        virtualStartMs,
         usage,
         playlistStore: null,
         playlistBase,
       });
-      const entry = { source: target.href, session, state: 'starting', error: null };
+      const entry = { source: target.href, sessionKey, session, state: 'starting', error: null };
       hlsSessions.set(id, entry);
       session.done.then(
         () => { if (hlsSessions.get(id) === entry && entry.state === 'starting') entry.state = 'stopped'; },
