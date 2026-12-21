@@ -36,7 +36,7 @@ async function readObject(url, signal, headers, fetchImpl) {
   return { body: Buffer.concat(chunks), length: size, contentType };
 }
 
-export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null }) {
+export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null, virtualLive = null, virtualStartMs = null }) {
   if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
   const objectClient = client ?? new S3Client({
@@ -69,7 +69,7 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, r
   // alone; that is what makes the whole-prefix sweep in close() safe:
   // it can never touch another channel's objects.
   const baseKey = `hls-test/${randomUUID()}`;
-  const session = new PlaylistSession({ baseKey, capacity, storage, retentionSeconds });
+  const session = new PlaylistSession({ baseKey, capacity, storage, retentionSeconds, virtualLive, virtualStartMs });
   let started = false;
   let closing = null;
   return {
