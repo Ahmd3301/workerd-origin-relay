@@ -26,19 +26,53 @@ export function hostList(value) {
   return new Set((value || '').split(',').map((host) => host.trim().toLowerCase()).filter(Boolean));
 }
 
-function allowedHttpsUrl(value, hosts) {
+// The relay is key-authenticated and only the bot calls it, so like the
+// Vercel/Lambda relays it accepts any public HTTPS host: Ahmed can add a
+// stream from a host nobody listed in advance. The old static allowlists
+// (ALLOWED_UPSTREAM_HOSTS / ALLOWED_ORIGIN_HOSTS) rejected every new
+// host with 400, which surfaced in the bot as "Probe failed: Source
+// replied 400" even though the source itself answered 200. What stays
+// blocked is anything non-public, so the relay cannot be aimed at the
+// runner itself or a cloud metadata endpoint.
+function isPrivateHost(hostname) {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 0 || a === 10 || a === 127 || a >= 224
+      || (a === 100 && b >= 64 && b <= 127)
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && (b === 0 || b === 168))
+      || (a === 198 && (b === 18 || b === 19));
+  }
+  if (h.includes(':')) {
+    return h === '::1' || h === '::'
+      || /^fe[89ab]/.test(h) || /^f[cd]/.test(h)
+      || /^::ffff:(127\.|10\.|192\.168\.|169\.254\.)/.test(h);
+  }
+  return false;
+}
+
+function allowedHttpsUrl(value) {
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.username || url.password) return null;
-    return hosts.has(url.hostname.toLowerCase()) ? url : null;
+    return isPrivateHost(url.hostname) ? null : url;
   } catch {
     return null;
   }
 }
 
-function allowedOrigin(value, hosts) {
-  const url = allowedHttpsUrl(value, hosts);
-  if (!url || url.pathname !== '/' || url.search || url.hash) return null;
+// Origin is optional: a stream added with Skip has none, and the relay
+// must fetch it without an Origin header instead of rejecting it.
+// Returns undefined for a malformed Origin, null for none, else the
+// origin string.
+function parseOrigin(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const url = allowedHttpsUrl(value);
+  if (!url || url.pathname !== '/' || url.search || url.hash) return undefined;
   return url.origin;
 }
 
@@ -59,11 +93,10 @@ function cleanHeaderValue(value) {
 }
 
 function upstreamHeaders({ origin, userAgent, referer, request }) {
-  const headers = new Headers({
-    origin,
-    referer: referer || `${origin}/`,
-    'user-agent': userAgent || 'Mozilla/5.0',
-  });
+  const headers = new Headers({ 'user-agent': userAgent || 'Mozilla/5.0' });
+  if (origin) headers.set('origin', origin);
+  const ref = referer || (origin ? `${origin}/` : null);
+  if (ref) headers.set('referer', ref);
   if (request) {
     for (const name of ['range', 'if-range', 'accept']) {
       const value = request.headers[name];
@@ -73,13 +106,13 @@ function upstreamHeaders({ origin, userAgent, referer, request }) {
   return headers;
 }
 
-async function fetchUpstream(target, { method, headers, hosts, fetchImpl }) {
+async function fetchUpstream(target, { method, headers, fetchImpl }) {
   let current = target;
   for (let redirects = 0; redirects <= 5; redirects++) {
     const upstream = await fetchImpl(current, { method, headers, redirect: 'manual' });
     const location = upstream.headers.get('location');
     if (![301, 302, 303, 307, 308].includes(upstream.status) || !location) return upstream;
-    const next = allowedHttpsUrl(new URL(location, current).href, hosts);
+    const next = allowedHttpsUrl(new URL(location, current).href);
     if (!next || redirects === 5) return new Response(null, { status: 502 });
     current = next;
   }
@@ -184,15 +217,16 @@ export function createRelayServer({
   usage = createUsageFromEnv(),
   playlistStore = new Map(),
 } = {}) {
-  const upHosts = upstreamHosts instanceof Set ? upstreamHosts : hostList(upstreamHosts);
-  const orgHosts = originHosts instanceof Set ? originHosts : hostList(originHosts);
+  // Legacy allowlist settings are accepted for compatibility but no
+  // longer restrict targets (see isPrivateHost above).
+  void upstreamHosts; void originHosts;
   const hlsSessions = new Map(); // id -> { source, session, state, error }
 
   async function handleRelay(req, res, url) {
     usage.relayRequest();
-    const target = allowedHttpsUrl(url.searchParams.get('u'), upHosts);
-    const origin = allowedOrigin(url.searchParams.get('o'), orgHosts);
-    if (!target || !origin) return sendText(res, 400, 'invalid relay target');
+    const target = allowedHttpsUrl(url.searchParams.get('u'));
+    const origin = parseOrigin(url.searchParams.get('o'));
+    if (!target || origin === undefined) return sendText(res, 400, 'invalid relay target');
     const headers = upstreamHeaders({
       origin,
       userAgent: cleanHeaderValue(url.searchParams.get('ua')),
@@ -200,7 +234,7 @@ export function createRelayServer({
       request: req,
     });
     try {
-      const upstream = await fetchUpstream(target, { method: req.method, headers, hosts: upHosts, fetchImpl });
+      const upstream = await fetchUpstream(target, { method: req.method, headers, fetchImpl });
       const out = { ...CORS_HEADERS };
       for (const name of ['accept-ranges', 'content-length', 'content-range', 'content-type', 'etag', 'last-modified']) {
         const value = upstream.headers.get(name);
@@ -251,9 +285,9 @@ export function createRelayServer({
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
       return sendJson(res, 400, { error: 'invalid_hls_id' });
     }
-    const target = allowedHttpsUrl(body.u, upHosts);
-    const origin = allowedOrigin(body.o, orgHosts);
-    if (!target || !origin) return sendJson(res, 400, { error: 'invalid_hls_target' });
+    const target = allowedHttpsUrl(body.u);
+    const origin = parseOrigin(body.o);
+    if (!target || origin === undefined) return sendJson(res, 400, { error: 'invalid_hls_target' });
     const capacity = body.capacity === undefined ? undefined : Number(body.capacity);
     if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 60)) {
       return sendJson(res, 400, { error: 'invalid_capacity' });
@@ -380,12 +414,9 @@ export function hlsConfiguredFromEnv(env = process.env) {
 async function main() {
   const relayKey = process.env.RELAY_SHARED_KEY;
   if (!relayKey || relayKey.length < 32) throw new Error('RELAY_SHARED_KEY must be at least 32 characters');
-  const upstreamHosts = hostList(process.env.ALLOWED_UPSTREAM_HOSTS);
-  const originHosts = hostList(process.env.ALLOWED_ORIGIN_HOSTS);
-  if (!upstreamHosts.size || !originHosts.size) throw new Error('ALLOWED_UPSTREAM_HOSTS and ALLOWED_ORIGIN_HOSTS are required');
   const hlsConfigured = hlsConfiguredFromEnv();
   const maxHlsSessions = Math.min(16, Math.max(1, Number(process.env.HLS_MAX_SESSIONS || 6) || 6));
-  const server = createRelayServer({ relayKey, upstreamHosts, originHosts, hlsConfigured, maxHlsSessions });
+  const server = createRelayServer({ relayKey, hlsConfigured, maxHlsSessions });
   const port = Number(process.env.PORT || 8080);
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   console.log(`Relay listening on 127.0.0.1:${port}; HLS engine ${hlsConfigured ? 'enabled (POST /hls)' : 'disabled (R2 settings missing)'}`);

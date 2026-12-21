@@ -36,8 +36,50 @@ test('relay contract: health, auth, allowlist and Origin forwarding', async () =
     assert.equal(seen[0].headers.get('referer'), 'https://player.example.test/');
     assert.equal(seen[0].headers.get('range'), 'bytes=0-3');
 
-    const evil = encodeURIComponent('https://evil.example.test/x.m3u8');
+    const evil = encodeURIComponent('https://127.0.0.1/x.m3u8');
     assert.equal((await fetch(`${base}/?u=${evil}&o=${origin}`, { headers: { 'x-relay-key': KEY } })).status, 400);
+    const meta = encodeURIComponent('https://169.254.169.254/latest/meta-data/');
+    assert.equal((await fetch(`${base}/?u=${meta}&o=${origin}`, { headers: { 'x-relay-key': KEY } })).status, 400);
+  });
+});
+
+test('relay + hls: new public host with skipped Origin is accepted (probe 400 regression)', async () => {
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    seen.push({ url: String(url), headers: init.headers });
+    return new Response('#EXTM3U', { status: 200 });
+  };
+  const starts = [];
+  const startHls = async ({ source, origin }) => {
+    starts.push({ source, origin });
+    return { masterUrl: 'https://cdn.example.test/hls/x/master.m3u8', ready: true, done: new Promise(() => {}), stop() {} };
+  };
+  await withServer({ fetchImpl, hlsConfigured: true, startHls }, async (base) => {
+    const headers = { 'x-relay-key': KEY };
+    // Exactly what the bot sends after Skip Origin + GitHub: o empty,
+    // host in no allowlist. This used to answer 400 invalid relay target.
+    for (const u of ['https://live-thaqafiya.asharq.com/asharq.m3u8',
+                     'https://vod-cdn.prod.servers8.com/outputs/x/master-avc.m3u8']) {
+      const res = await fetch(`${base}/?u=${encodeURIComponent(u)}&o=`, { headers });
+      assert.equal(res.status, 200, u);
+      assert.equal(await res.text(), '#EXTM3U');
+    }
+    assert.equal(seen[0].headers.get('origin'), null);
+    assert.equal(seen[0].headers.get('referer'), null);
+
+    // Malformed Origin still rejected; private target still rejected.
+    const u = encodeURIComponent('https://live-thaqafiya.asharq.com/asharq.m3u8');
+    assert.equal((await fetch(`${base}/?u=${u}&o=${encodeURIComponent('https://x.test/path')}`, { headers })).status, 400);
+    assert.equal((await fetch(`${base}/?u=${encodeURIComponent('http://live-thaqafiya.asharq.com/asharq.m3u8')}&o=`, { headers })).status, 400);
+
+    // Engine start with skipped Origin and a new host works too.
+    const started = await fetch(`${base}/hls`, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'el', u: 'https://live-thaqafiya.asharq.com/asharq.m3u8', o: '' }),
+    });
+    assert.equal(started.status, 202);
+    assert.equal(starts[0].origin, null);
   });
 });
 

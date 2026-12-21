@@ -46,11 +46,10 @@ Keep this repository private. In **Settings → Secrets and variables → Action
 
 Add these repository variables:
 
-- `ALLOWED_UPSTREAM_HOSTS`: comma-separated HTTPS hostnames that broadcasts may use.
-- `ALLOWED_ORIGIN_HOSTS`: comma-separated HTTPS hostnames allowed as Origin values.
+- `ALLOWED_UPSTREAM_HOSTS` / `ALLOWED_ORIGIN_HOSTS`: legacy, no longer enforced. The key-authenticated relay accepts any public HTTPS host (private/loopback/metadata hosts stay blocked) and an empty Origin, so a newly added stream probes through GitHub without pre-listing its host.
 - `BOT_CALLBACK_URL`: the bot Worker callback URL.
 
-The Action does not receive a stream URL or Origin at startup. It accepts those per request from the bot and enforces the configured host allowlists. The shared relay key is sent as `x-relay-key` by the bot and never appears in a URL or log.
+The Action does not receive a stream URL or Origin at startup. It accepts those per request from the bot, requires the shared relay key, and rejects non-public target hosts. The shared relay key is sent as `x-relay-key` by the bot and never appears in a URL or log.
 
 ## Start and stop
 
