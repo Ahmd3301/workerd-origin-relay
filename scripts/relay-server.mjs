@@ -85,6 +85,12 @@ function keyMatches(expected, actual) {
 
 // Optional per-stream User-Agent / Referer from the bot. Reject anything
 // that could smuggle extra headers.
+function cleanStreamName(value) {
+  if (typeof value !== 'string') return null;
+  const name = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
+  return name || null;
+}
+
 function cleanHeaderValue(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
@@ -145,7 +151,7 @@ async function readJsonBody(req) {
 // Default HLS starter: the R2 session from src/runtime, fetching the
 // source with the same Origin/Referer/User-Agent the relay would use,
 // so Origin-protected playlists and segments work through the engine.
-export async function startR2HlsSession({ source, origin, userAgent, referer, capacity, virtualLive = null, virtualStartMs = null, usage, playlistStore = null, playlistBase = null, env = process.env }) {
+export async function startR2HlsSession({ id = null, source, origin, userAgent, referer, capacity, virtualLive = null, virtualStartMs = null, usage, playlistStore = null, playlistBase = null, env = process.env }) {
   const { createR2Session } = await import('../src/runtime/r2-session.mjs');
   const controller = new AbortController();
   const runtime = createR2Session({
@@ -160,6 +166,7 @@ export async function startR2HlsSession({ source, origin, userAgent, referer, ca
     usage,
     playlistStore,
     playlistBase,
+    streamId: id,
   });
   const done = runtime.run(source, {
     onError({ failures }) { console.error('HLS track update failed; attempt', failures); },
@@ -218,6 +225,7 @@ export function createRelayServer({
   fetchImpl = fetch,
   usage = createUsageFromEnv(),
   playlistStore = new Map(),
+  now = () => Date.now(),
 } = {}) {
   // Legacy allowlist settings are accepted for compatibility but no
   // longer restrict targets (see isPrivateHost above).
@@ -225,7 +233,9 @@ export function createRelayServer({
   const hlsSessions = new Map(); // id -> { source, session, state, error }
 
   async function handleRelay(req, res, url) {
-    usage.relayRequest();
+    const streamId = /^[A-Za-z0-9_-]{1,64}$/.test(url.searchParams.get('sid') || '')
+      ? url.searchParams.get('sid') : null;
+    usage.relayRequest(streamId);
     const target = allowedHttpsUrl(url.searchParams.get('u'));
     const origin = parseOrigin(url.searchParams.get('o'));
     if (!target || origin === undefined) return sendText(res, 400, 'invalid relay target');
@@ -242,13 +252,13 @@ export function createRelayServer({
         const value = upstream.headers.get(name);
         if (value) out[name] = value;
       }
-      if (upstream.status >= 400) usage.relayError();
+      if (upstream.status >= 400) usage.relayError(streamId);
       res.writeHead(upstream.status, out);
       if (req.method === 'HEAD' || !upstream.body) return res.end();
-      for await (const chunk of upstream.body) { usage.relayBytes(chunk.length); res.write(chunk); }
+      for await (const chunk of upstream.body) { usage.relayBytes(chunk.length, streamId); res.write(chunk); }
       res.end();
     } catch {
-      usage.relayError();
+      usage.relayError(streamId);
       if (!res.headersSent) sendText(res, 502, 'upstream request failed');
       else res.end();
     }
@@ -276,7 +286,16 @@ export function createRelayServer({
   }
 
   function hlsView(id, entry) {
-    return { id, status: hlsStatus(entry), masterUrl: entry.session.masterUrl, ...(entry.error ? { error: entry.error } : {}) };
+    return {
+      id,
+      ...(entry.name ? { name: entry.name } : {}),
+      status: hlsStatus(entry),
+      startedAt: entry.startedAtMs ? new Date(entry.startedAtMs).toISOString() : null,
+      uptimeSec: entry.startedAtMs
+        ? Math.max(0, Math.round((now() - entry.startedAtMs) / 1000)) : null,
+      masterUrl: entry.session.masterUrl,
+      ...(entry.error ? { error: entry.error } : {}),
+    };
   }
 
   async function handleHlsStart(req, res) {
@@ -302,6 +321,7 @@ export function createRelayServer({
       : body.virtualLive === true;
     const virtualStartMs = Number.isFinite(Number(body.vliveStart)) &&
       Number(body.vliveStart) > 0 ? Number(body.vliveStart) : null;
+    const name = cleanStreamName(body.name);
     const existing = hlsSessions.get(id);
     // Same source but a changed window/virtual-live choice is a new
     // session: Ahmed editing the window in the bot must take effect
@@ -309,6 +329,8 @@ export function createRelayServer({
     const sessionKey = JSON.stringify([target.href, capacity ?? null,
       virtualLive, virtualStartMs]);
     if (existing && existing.sessionKey === sessionKey && existing.state !== 'error') {
+      if (name) existing.name = name;
+      usage.streamSeen(id, { name: existing.name, state: hlsStatus(existing) });
       return sendJson(res, 200, hlsView(id, existing));
     }
     if (!existing && hlsSessions.size >= maxHlsSessions) {
@@ -326,9 +348,12 @@ export function createRelayServer({
     // domain, so any playlistBase a caller sends is ignored and
     // playlists are never served from relay memory to viewers.
     const playlistBase = null;
+    const startedAtMs = now();
+    usage.streamStart(id, { name, state: 'starting', force: true });
     try {
       const session = await startHls({
         id,
+        name,
         source: target.href,
         origin,
         userAgent: cleanHeaderValue(body.ua),
@@ -340,14 +365,26 @@ export function createRelayServer({
         playlistStore: null,
         playlistBase,
       });
-      const entry = { source: target.href, sessionKey, session, state: 'starting', error: null };
+      const entry = { source: target.href, sessionKey, session, state: 'starting', error: null, name, startedAtMs };
       hlsSessions.set(id, entry);
       session.done.then(
-        () => { if (hlsSessions.get(id) === entry && entry.state === 'starting') entry.state = 'stopped'; },
-        (error) => { if (hlsSessions.get(id) === entry) { entry.state = 'error'; entry.error = error.message; } },
+        () => {
+          if (hlsSessions.get(id) === entry && entry.state === 'starting') {
+            entry.state = 'stopped';
+            usage.streamStop(id, 'stopped');
+          }
+        },
+        (error) => {
+          if (hlsSessions.get(id) === entry) {
+            entry.state = 'error';
+            entry.error = error.message;
+            usage.streamStop(id, 'error');
+          }
+        },
       );
       return sendJson(res, 202, hlsView(id, entry));
     } catch (error) {
+      usage.streamStop(id, 'error');
       return sendJson(res, 502, { error: 'hls_start_failed', detail: error.message });
     }
   }
@@ -365,6 +402,9 @@ export function createRelayServer({
       if (url.pathname === '/usage' && req.method === 'GET') {
         if (!authed) return sendJson(res, 403, { error: 'forbidden' });
         if (!usage.enabled) return sendJson(res, 503, { error: 'usage_disabled' });
+        for (const [sid, entry] of hlsSessions) {
+          usage.streamSeen(sid, { name: entry.name, state: hlsStatus(entry) });
+        }
         return sendJson(res, 200, usage.snapshot({ history: url.searchParams.get('history') === '1' }));
       }
       if (url.pathname === '/hls') {
@@ -393,12 +433,14 @@ export function createRelayServer({
             // only reports that R2 deletion outlived the stop bound
             // and is finishing in the background.
             const settled = entry ? await stopEntry(entry) : true;
+            if (entry) usage.streamStop(id, 'stopped');
             return sendJson(res, 200, { id, status: 'stopped',
               ...(settled ? {} : { cleanup: 'pending' }) });
           }
-          const entries = [...hlsSessions.values()];
+          const entries = [...hlsSessions.entries()];
           hlsSessions.clear();
-          const settled = await Promise.all(entries.map(stopEntry));
+          const settled = await Promise.all(entries.map(([, entry]) => stopEntry(entry)));
+          for (const [sid] of entries) usage.streamStop(sid, 'stopped');
           return sendJson(res, 200, { status: 'stopped',
             ...(settled.every(Boolean) ? {} : { cleanup: 'pending' }) });
         }
@@ -414,9 +456,10 @@ export function createRelayServer({
   // hlsStopTimeoutMs, in parallel). Used by process shutdown; the
   // server 'close' event is the fallback for any other close path.
   server.stopHlsSessions = async () => {
-    const entries = [...hlsSessions.values()];
+    const entries = [...hlsSessions.entries()];
     hlsSessions.clear();
-    await Promise.all(entries.map(stopEntry));
+    await Promise.all(entries.map(([, entry]) => stopEntry(entry)));
+    for (const [sid] of entries) usage.streamStop(sid, 'stopped');
   };
   usage.start();
   server.on('close', () => { usage.stop(); void server.stopHlsSessions(); });

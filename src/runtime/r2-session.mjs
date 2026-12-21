@@ -36,7 +36,7 @@ async function readObject(url, signal, headers, fetchImpl) {
   return { body: Buffer.concat(chunks), length: size, contentType };
 }
 
-export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null, virtualLive = null, virtualStartMs = null }) {
+export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null, virtualLive = null, virtualStartMs = null, streamId = null }) {
   if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
   const objectClient = client ?? new S3Client({
@@ -50,20 +50,20 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, r
   try {
     if (usage?.enabled && objectClient.middlewareStack && !objectClient.__usageCounted) {
       objectClient.middlewareStack.add(next => async args => {
-        try { usage.r2Attempt(Array.isArray(args.schema) ? args.schema[2] : 'Unknown', usage.currentR2Kind?.() ?? null); } catch { /* ignore */ }
+        try { usage.r2Attempt(Array.isArray(args.schema) ? args.schema[2] : 'Unknown', usage.currentR2Context?.() ?? usage.currentR2Kind?.() ?? null); } catch { /* ignore */ }
         return next(args);
       }, { step: 'deserialize', priority: 'low', name: 'usage-attempt-counter' });
       objectClient.__usageCounted = true;
       countAttempts = false;
     }
   } catch { countAttempts = true; }
-  const storage = new R2Storage({ client: objectClient, bucket, publicBase, usage, countAttempts, playlistStore, playlistBase,
+  const storage = new R2Storage({ client: objectClient, bucket, publicBase, usage, countAttempts, playlistStore, playlistBase, streamId,
     readSource: async url => {
       try {
         const result = await readObject(url, signal, headers, fetchImpl);
-        usage?.engineFetch('segment', result.length);
+        usage?.engineFetch('segment', result.length, streamId);
         return result;
-      } catch (error) { usage?.engineError(); throw error; }
+      } catch (error) { usage?.engineError(streamId); throw error; }
     } });
   // Every session gets a unique random prefix, owned by this session
   // alone; that is what makes the whole-prefix sweep in close() safe:
@@ -89,9 +89,9 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, r
         readPlaylist: async url => {
           try {
             const text = await (await readResponse(url, signal, headers, fetchImpl, 5000)).text();
-            usage?.engineFetch('playlist', text.length);
+            usage?.engineFetch('playlist', text.length, streamId);
             return text;
-          } catch (error) { usage?.engineError(); throw error; }
+          } catch (error) { usage?.engineError(streamId); throw error; }
         },
         ...options,
       });
