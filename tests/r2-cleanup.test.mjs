@@ -80,7 +80,7 @@ test('cleanup sweep deletes only the stopped session prefix, everything in it', 
   assert.deepEqual([...objects.keys()].sort(),
     ['hls-test/bbb/master.m3u8', 'hls-test/bbb/track-0/g0/s11.m4s']);
 
-  // Idempotent, and a closed session cannot republish anything.
+  // Idempotent, and a closed session cannot publish anything.
   assert.deepEqual(await session.cleanup({ sweep: true }), result);
   assert.equal(storage.prefixSweeps.length, 1);
   assert.equal(await session.updateTrack(tracks[0], mediaBody('video', 12)), false);

@@ -14,8 +14,9 @@ export class R2Storage {
     // track playlists are kept in memory (served by the relay) instead
     // of a PutObject per segment per track. Playlist Puts were ~half
     // of all Class A operations (310 of 681 in 5 minutes in the field
-    // report); segments stay in R2 and the master is still Put every
-    // republish interval as the session heartbeat/health proof.
+    // report). The production path does not use this: master, track
+    // playlists and segments are all published to R2 behind the CDN
+    // domain, and the tunnel is control-only.
     this.playlistStore = playlistStore;
     this.playlistBase = playlistBase ? String(playlistBase).replace(/\/+$/, '') : null;
   }
@@ -74,21 +75,15 @@ export class R2Storage {
     await this.send(new PutObjectCommand({
       Bucket: this.bucket, Key: key, Body: text,
       ContentType: 'application/vnd.apple.mpegurl',
-      // Media playlists are rewritten every few seconds as the live window
-      // advances, so they must never be stored by a shared cache: a cached
-      // copy freezes MEDIA-SEQUENCE for the player while the segments it
-      // references are deleted from storage. The master is immutable for
-      // the life of a session and may be cached. Note that a CDN cache rule
-      // with an edge-TTL override ignores these headers entirely; the rule
-      // for the public host must bypass or respect origin for *.m3u8
-      // (see docs/hls.md).
-      // The master is no longer immutable: subtitle renditions are
-      // added/withheld as their validity is proven and BANDWIDTH is
-      // corrected from measurements, so a 3-hour TTL would keep
-      // serving the first (possibly subtitle-poisoned) copy. 10s
-      // still absorbs viewer-start bursts while letting a corrected
-      // BANDWIDTH reach new joiners quickly.
-      CacheControl: master ? 'public, max-age=10' : 'no-store',
+      // Media playlists are rewritten every few seconds as the live
+      // window advances, so the origin asks shared caches not to store
+      // them; the domain cache rule gives them a 2-second edge TTL.
+      // The master is written exactly once at the start of a session
+      // and is immutable for the whole stream, so it carries the same
+      // 3-hour TTL as the domain cache rule for master.m3u8. A restart
+      // uses a new session prefix and therefore a new master URL, so
+      // the long TTL can never serve a previous session's master.
+      CacheControl: master ? 'public, max-age=10800' : 'no-store',
     }), master ? 'master' : 'playlist');
   }
 

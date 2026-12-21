@@ -2,10 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PlaylistSession } from '../src/relay/session.mjs';
 
-// Field (2026-12-21): master republished 31x in 5 minutes because
-// BANDWIDTH/AVERAGE-BANDWIDTH drift with every measured segment and
-// any change could republish after 5s. Bandwidth-only drift must ride
-// the 60s republish (~6 per 5 minutes); structural changes stay fast.
+// Ahmed's order (2026-12-21): the master is written once at the
+// start and never rewritten during the stream. BANDWIDTH drift,
+// structural changes and the passage of time must not rewrite it.
 const MASTER = '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Arabic",URI="audio.m3u8"\n' +
   '#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,AUDIO="a"\nvideo.m3u8';
 
@@ -15,7 +14,7 @@ function mediaBody(name, first) {
     `#EXTINF:3.84,\n${name}-${first + 1}.m4s`].join('\n');
 }
 
-test('master: bandwidth drift republishes at most every 60s (~6/5min)', async () => {
+test('master: written exactly once despite bandwidth drift over 5 minutes', async () => {
   let now = 0;
   const objects = new Map();
   let masterPuts = 0;
@@ -55,6 +54,5 @@ test('master: bandwidth drift republishes at most every 60s (~6/5min)', async ()
     }
     await session.publishMasterIfDue();
   }
-  assert.ok(masterPuts <= 7, `master puts in 5min: ${masterPuts} (was 31)`);
-  assert.ok(masterPuts >= 5, `master still republishes: ${masterPuts}`);
+  assert.equal(masterPuts, 1, `master puts in 5min: ${masterPuts} (was 31, then ~6)`);
 });

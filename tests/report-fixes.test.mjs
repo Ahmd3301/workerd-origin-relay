@@ -143,23 +143,33 @@ test('valid subtitles are published DEFAULT=NO, never auto-selected', async () =
   assert.match(master, /SUBTITLES="subs"/);
 });
 
-test('subtitle copy failure does not block video/audio or the master', async () => {
+test('subtitle copy failure delays sole master only for bounded decision window', async () => {
   const storage = fakeStorage({ failCopy: (s) => s.includes('/subs/') });
   const nowRef = { now: 1_000_000 };
   const session = makeSession(storage, nowRef);
   await session.updateAll(cycleEntries(100, { subtitleMode: 'valid' }));
+  assert.equal(storage.objects.has('hls-test/test/master.m3u8'), false,
+    'unproven subtitle gets its short chance to prove itself');
+  assert.equal(segmentUris(playlistOf(storage, 2)).length, 7,
+    'video/audio publish meanwhile');
+  nowRef.now += 8000;
+  await session.updateAll(cycleEntries(101, { subtitleMode: 'valid' }));
   const master = storage.objects.get('hls-test/test/master.m3u8');
-  assert.ok(master, 'master published despite subtitle 404s');
+  assert.ok(master, 'master published after bounded wait despite subtitle 404s');
   assert.doesNotMatch(master, /SUBTITLES/);
-  assert.equal(segmentUris(playlistOf(storage, 2)).length, 7);
 });
 
-test('missing subtitle playlist does not hold the master hostage', async () => {
+test('missing subtitle playlist does not hold the sole master hostage', async () => {
   const storage = fakeStorage();
   const nowRef = { now: 1_000_000 };
   const session = makeSession(storage, nowRef);
   await session.updateAll(cycleEntries(100, { subtitleMode: 'missing' }));
-  assert.ok(storage.objects.get('hls-test/test/master.m3u8'));
+  assert.equal(storage.objects.has('hls-test/test/master.m3u8'), false);
+  nowRef.now += 8000;
+  await session.updateAll(cycleEntries(101, { subtitleMode: 'missing' }));
+  const master = storage.objects.get('hls-test/test/master.m3u8');
+  assert.ok(master, 'master published once the decision window expires');
+  assert.doesNotMatch(master, /SUBTITLES/);
 });
 
 test('DUP/SKIP source segment: published playlist has no duplicate and no sequence jump', async () => {

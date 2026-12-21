@@ -13,10 +13,15 @@ Without R2 secrets the engine is disabled and the relay is unaffected.
 - `src/hls/playlist.mjs` parses master and media playlists.
 - `src/hls/window.mjs` renders playlists and maintains segment windows.
 - `src/relay/track.mjs` publishes a track after its media objects are copied.
-- `src/relay/session.mjs` coordinates tracks, publishes the master when all
-  are ready and republishes it periodically (every 60 seconds by default)
-  so an externally deleted master object self-heals within one interval
-  instead of staying at 404 while the track playlists keep advancing.
+- `src/relay/session.mjs` coordinates tracks and publishes the master
+  exactly once, at the start of the session, when every core track is
+  ready and caught up. It is never rewritten while the stream runs:
+  BANDWIDTH/CODECS are measured from the first window and frozen, a
+  proven-valid subtitle rendition is included `DEFAULT=NO` (an unproven
+  one gets a short bounded decision window, a proven-broken one is
+  omitted), and an externally deleted master is not self-healed.
+  Stopping deletes the session prefix; restarting creates a new prefix
+  and writes that session's single master.
 - `src/relay/poll.mjs` polls tracks using a caller-supplied playlist reader.
 - `src/storage/r2.mjs` implements object operations using a caller-supplied client and source reader.
 
@@ -58,26 +63,13 @@ low-latency parts are rejected. Source gaps are marked with discontinuities.
 Real-player compatibility still requires validation against the actual
 source after a restart. The window length can be overridden.
 
-R2 cache headers are requested by the adapter: segments and the session
-master are cacheable, media playlists are published with
-`Cache-Control: no-store` because they are rewritten every few seconds as
-the live window advances. The CDN in front of the public host must honour
-that. A cache rule that caches everything on the host with an edge-TTL
-override (for example a rule created to cache segments) also caches the
-media playlists and ignores the origin headers, which freezes
-`MEDIA-SEQUENCE` at whatever copy was cached first while the engine keeps
-advancing in R2; the segments referenced by the frozen playlist are then
-deleted after their retention period and the player fails with an I/O
-error. The public host therefore needs a rule placed before any
-cache-everything segment rule that bypasses the cache (or respects the
-origin TTL) for playlists, for example:
-
-```text
-(http.host eq "cdn.example.test" and ends_with(http.request.uri.path, ".m3u8"))
--> Bypass cache
-```
-
-Segments keep the long edge TTL. Live R2 publication still requires
+R2 cache headers are requested by the adapter: the once-written session
+master carries `public, max-age=10800` (3 hours, matching the domain
+cache rule for `master.m3u8`), segments carry 600 seconds, and media
+playlists are published with `Cache-Control: no-store` because they are
+rewritten every few seconds as the live window advances; the domain
+cache rule gives those playlists a 2-second edge TTL and segments
+600 seconds. Live R2 publication still requires
 validation against the actual source and bucket; the relay contract itself
 is covered by tests.
 

@@ -104,7 +104,7 @@ test('Madrid BANDWIDTH: declared floor no longer sticks, measured peak + audio +
 
   // Advance further; the rolling measured value stays put.
   for (let cycle = 1; cycle <= 6; cycle++) {
-    clock += 6000; // past the 5s master-republish throttle
+    clock += 6000;
     await session.updateAll(cycleEntries(100 + cycle));
   }
   master = storage.objects.get('hls-test/madrid/master.m3u8');

@@ -218,23 +218,24 @@ function calibrateTimes(media, times) {
 // A session operates on playlist text and an injected storage adapter.
 // Network transport and scheduling are deliberately supplied by its caller.
 export class PlaylistSession {
-  constructor({ baseKey, storage, capacity, now = Date.now, masterRepublishMs = 60000,
+  constructor({ baseKey, storage, capacity, now = Date.now,
     retentionSeconds, collectIntervalMs = 30000, startOffsetSeconds = null,
-    copyDeadlineMs = 700, prefetchSegments = 1 }) {
-    if (!Number.isFinite(masterRepublishMs) || masterRepublishMs < 0) {
-      throw new Error('Invalid master republish interval');
+    copyDeadlineMs = 700, prefetchSegments = 1,
+    subtitleDecisionMs = 8000 }) {
+    if (!Number.isFinite(subtitleDecisionMs) || subtitleDecisionMs < 0) {
+      throw new Error('Invalid subtitle decision interval');
     }
     this.baseKey = baseKey;
     this.storage = storage;
     this.capacity = capacity;
     this.now = now;
-    this.masterRepublishMs = masterRepublishMs;
+    this.subtitleDecisionMs = subtitleDecisionMs;
     this.tracks = new Map();
     this.master = null;
     this.masterPublished = false;
     this.masterPublication = null;
     this.masterPublishedAt = null;
-    this.masterAttemptedAt = null;
+    this.masterDecisionStartedAt = null;
     this.masterError = null;
     this.buffered = new Map();
     this.timelineOrigin = null;
@@ -248,8 +249,6 @@ export class PlaylistSession {
     // covers every track; collect() forces a flush at shutdown.
     this.collectIntervalMs = collectIntervalMs;
     this.lastCollectAt = null;
-    this.masterSignature = null;
-    this.masterStructuralSignature = null;
     // Optional EXT-X-START magnitude override (seconds behind the
     // published live edge); null derives it from the segment duration.
     this.startOffsetSeconds = startOffsetSeconds;
@@ -925,14 +924,15 @@ export class PlaylistSession {
     };
     if (this.lastPublishInfo.partial) this.stats.partialPublishes++;
     if (changed && !advanced) this.stats.noAdvancePublishes++;
-    // Cleanup and master republication run in the background: neither
-    // affects the playlists just published, and awaiting them added
-    // their latency to every publish period. Deletion still happens
-    // every cycle (collect() below chains onto the same promise, and
-    // the poll loop awaits it once at shutdown).
+    // Cleanup runs in the background: it does not affect the playlists
+    // just published, and awaiting it added its latency to every
+    // publish period. Deletion still happens every cycle (collect()
+    // below chains onto the same promise, and the poll loop awaits it
+    // once at shutdown). The master is written once, at the start:
+    // after that successful write this is a no-op for the whole
+    // session, so no periodic or structural republication can occur.
     this.collectInBackground();
-    if (this.masterPublished) this.publishMasterIfDue().catch(() => {});
-    else await this.publishMasterIfDue();
+    if (!this.masterPublished) await this.publishMasterOnce();
     return changed;
   }
 
@@ -949,31 +949,32 @@ export class PlaylistSession {
     return this.updateAll(entries);
   }
 
-  // The master content never changes during a session, but the stored
-  // object can still disappear from outside the engine (for example a
-  // retention cleanup sweeping the session prefix). Track playlists heal
-  // themselves because they are rewritten whenever the window advances;
-  // the master was written exactly once, so an external deletion left it
-  // at 404 for the rest of the session while the tracks kept advancing.
-  // Republishing it periodically from the poll path makes the session
-  // self-healing: a deleted master reappears within one interval.
-  // The published master is derived, not copied verbatim:
+  // The master is written exactly once, at the start of the session,
+  // and never rewritten while the stream runs: no periodic heartbeat,
+  // no BANDWIDTH-drift update, no structural update, and no
+  // self-healing rewrite if the object is deleted externally. That is
+  // safe only because the first (and sole) master is complete:
+  // - every core video/audio track is ready and caught up to the
+  //   session edge before it is written, so every quality and audio
+  //   rendition is announced with its fixed playlist URL;
+  // - BANDWIDTH/AVERAGE-BANDWIDTH and the CODECS correction are
+  //   measured from the first published window (7 segments) rather
+  //   than copied from the origin declaration, then frozen;
   // - subtitle renditions appear only once proven valid (distinct,
   //   copied segments) and always DEFAULT=NO, so a player never
   //   auto-selects a subtitle track whose failure could kill
   //   playback; variants lose SUBTITLES="..." when no valid
-  //   rendition remains in that group;
-  // - BANDWIDTH is the measured peak segment bitrate of the variant
-  //   plus its audio group, plus 15% headroom, rounded up, with a
-  //   per-resolution floor; it replaces the origin declaration in
-  //   both directions once enough segments are measured (see
-  //   correctedBandwidth above for the Madrid root cause);
-  // - CODECS mp4a.40.5 (HE-AAC) is corrected to mp4a.40.2 (AAC-LC)
-  //   when the measured audio bitrate is far above HE-AAC territory
-  //   (>80 kbps average; this origin's audio measures ~96 kbps AAC
-  //   in ~140 kbps of TS). Without measurements the origin values
-  //   are kept. EXT-X-MEDIA has no BANDWIDTH attribute in HLS, so
-  //   none is invented for audio renditions.
+  //   rendition remains in that group. Because there is no second
+  //   master to add a late-proving subtitle track, an unproven
+  //   subtitle track gets a short bounded decision window (see
+  //   publishMasterOnce) instead of being omitted on a transient
+  //   first-cycle timeout, while a proven-broken one is omitted
+  //   immediately and never blocks video/audio.
+  // A track that freezes later stays announced: its playlist URL is
+  // fixed and it resumes advancing in place when it recovers, but new
+  // joiners may be offered that stale rendition until then. Stopping
+  // deletes the whole session prefix; starting again creates a new
+  // session with a new prefix and writes its own single master.
   buildMaster() {
     const trackFor = uri => this.tracks.get(uri);
     const audioPeakByGroup = new Map();
@@ -988,32 +989,15 @@ export class PlaylistSession {
       audioAverageByGroup.set(group, Math.max(audioAverageByGroup.get(group) ?? 0,
         publisher.averageBitrate));
     }
-    // A rendition frozen more than two segments behind the session
-    // edge is withheld from the master while an alternative exists,
-    // so new joiners are not offered a playlist that cannot advance;
-    // it reappears automatically when it catches up. The last
-    // rendition of a group and the freshest variant are always kept.
-    const frozen = uri => {
-      const track = uri ? trackFor(uri) : null;
-      return this.masterPublished && track?.ready &&
-        this.publishedEndSequence !== null &&
-        (track.publisher?.publishedEndSequence ?? -Infinity) <
-          this.publishedEndSequence - 2;
-    };
-    const audioGroupSizes = new Map();
-    for (const rendition of this.master.renditions) {
-      if (rendition.attrs.TYPE === 'AUDIO') {
-        audioGroupSizes.set(rendition.attrs['GROUP-ID'],
-          (audioGroupSizes.get(rendition.attrs['GROUP-ID']) ?? 0) + 1);
-      }
-    }
+    // Every core rendition is announced in the sole master. There is
+    // no later master to withdraw a rendition that freezes or to add
+    // one back when it recovers; its fixed playlist simply resumes
+    // advancing in place.
     const liveAudioGroups = new Set();
     const renditions = [];
     const liveSubtitleGroups = new Set();
     for (const rendition of this.master.renditions) {
       const attrs = { ...rendition.attrs };
-      if (attrs.TYPE === 'AUDIO' && frozen(rendition.uri) &&
-          audioGroupSizes.get(attrs['GROUP-ID']) > 1) continue;
       if (attrs.TYPE === 'AUDIO') liveAudioGroups.add(attrs['GROUP-ID']);
       if (attrs.TYPE === 'SUBTITLES') {
         const track = rendition.uri ? trackFor(rendition.uri) : null;
@@ -1024,13 +1008,7 @@ export class PlaylistSession {
       }
       renditions.push({ attrs, uri: rendition.uri });
     }
-    const freshestVariant = this.master.variants.reduce((best, variant) => {
-      const end = trackFor(variant.uri)?.publisher?.publishedEndSequence ?? -Infinity;
-      return end > (best?.end ?? -Infinity) ? { variant, end } : best;
-    }, null)?.variant;
-    const variants = this.master.variants
-      .filter(variant => variant === freshestVariant || !frozen(variant.uri))
-      .map(variant => {
+    const variants = this.master.variants.map(variant => {
       const attrs = { ...variant.attrs };
       if (attrs.SUBTITLES && !liveSubtitleGroups.has(attrs.SUBTITLES)) {
         delete attrs.SUBTITLES;
@@ -1089,8 +1067,9 @@ export class PlaylistSession {
     });
   }
 
-  async publishMasterIfDue() {
-    if (this.closed) return;
+  async publishMasterOnce() {
+    if (this.closed || this.masterPublished) return;
+    if (this.masterPublication) return this.masterPublication;
     // Video/audio must be ready; subtitles are optional and must
     // never hold the master (and therefore the whole channel)
     // hostage while their playlist or segments are broken.
@@ -1098,56 +1077,56 @@ export class PlaylistSession {
       .filter(t => t.kind !== 'subtitles').every(t => t.ready)) return;
     // First master only once every core track has caught up to the
     // session edge (within one segment): a track that published
-    // behind while lagging must not debut in the master a segment
-    // or more behind the others.
-    if (!this.masterPublished && this.publishedEndSequence !== null &&
+    // behind while lagging must not debut in the sole master a
+    // segment or more behind the others.
+    if (this.publishedEndSequence !== null &&
         this.stats.advances < 5 &&
         [...this.tracks.values()]
           .filter(t => t.kind !== 'subtitles')
           .some(t => (t.publisher?.publishedEndSequence ?? -Infinity) <
             this.publishedEndSequence - 1)) return;
-    const now = this.now();
+    // Subtitle decision: a ready subtitle track has been proven
+    // valid or broken, so it can be included or omitted now. A
+    // not-ready one may only have hit a transient copy timeout or a
+    // slow first playlist fetch; because no second master will ever
+    // add it, give it a short bounded window to prove itself. The
+    // bound means a missing/broken subtitle playlist delays the
+    // master by at most subtitleDecisionMs, never indefinitely.
+    const unprovenSubtitles = [...this.tracks.values()]
+      .filter(t => t.kind === 'subtitles' && !t.ready);
+    if (unprovenSubtitles.length && this.subtitleDecisionMs > 0) {
+      const now = this.now();
+      this.masterDecisionStartedAt ??= now;
+      if (now - this.masterDecisionStartedAt < this.subtitleDecisionMs) return;
+    }
     const resolve = sourceUrl => {
       const key = this.tracks.get(sourceUrl).key;
       return this.storage.playlistUrl ? this.storage.playlistUrl(key)
         : this.storage.publicUrl(key);
     };
     const master = renderMaster(this.buildMaster(), resolve, resolve);
-    const changed = master !== this.masterSignature;
-    // BANDWIDTH/AVERAGE-BANDWIDTH drift a little with every measured
-    // segment; treating that as a master change republished it every
-    // ~10s (31 Class A in 5 minutes in the field). Only structural
-    // changes (track set, codecs, URLs) may republish early;
-    // bandwidth-only drift rides the normal 60s republish, so a
-    // steady session costs ~6 master Puts per 5 minutes.
-    const structural = master.replace(/A?V?E?R?A?G?E?-?BANDWIDTH=\d+/g, 'BANDWIDTH=N');
-    const structuralChanged = structural !== this.masterStructuralSignature;
-    const lastAttempt = Math.max(this.masterPublishedAt ?? -Infinity,
-      this.masterAttemptedAt ?? -Infinity);
-    if (this.masterPublished && now - lastAttempt < 5000) return;
-    if (this.masterPublished && !structuralChanged &&
-        now - lastAttempt < this.masterRepublishMs) return;
-    if (!this.masterPublication) {
-      this.masterAttemptedAt = now;
-      this.masterPublication = this.storage.publish(`${this.baseKey}/master.m3u8`, master)
-        .then(() => {
-          this.masterPublished = true;
-          this.masterPublishedAt = this.now();
-          this.masterSignature = master;
-          this.masterStructuralSignature = structural;
-          this.masterError = null;
-        })
-        .catch(error => {
-          this.masterError = error;
-          // The first publication must succeed before the session may
-          // report ready, so its failure propagates to the poll loop,
-          // which backs off and retries. A failed republication must not
-          // stall track polling; it is retried after the interval.
-          if (!this.masterPublished) throw error;
-        })
-        .finally(() => { this.masterPublication = null; });
-    }
+    this.masterPublication = this.storage.publish(`${this.baseKey}/master.m3u8`, master)
+      .then(() => {
+        this.masterPublished = true;
+        this.masterPublishedAt = this.now();
+        this.masterError = null;
+      })
+      .catch(error => {
+        this.masterError = error;
+        // The sole publication must succeed before the session may
+        // report ready, so its failure propagates to the poll loop,
+        // which backs off and retries the first write. Once a write
+        // has succeeded, masterPublished makes every later call a
+        // no-op: exactly one successful master write per session.
+        throw error;
+      })
+      .finally(() => { this.masterPublication = null; });
     await this.masterPublication;
+  }
+
+  // Backwards-compatible name for existing callers/tests.
+  async publishMasterIfDue() {
+    return this.publishMasterOnce();
   }
 
   collectInBackground(force = false) {
@@ -1249,7 +1228,7 @@ export class PlaylistSession {
   // by timeoutMs, after which it reports timedOut and any deletion
   // still in flight continues in the background. It is idempotent:
   // repeat calls return the same result. The session is closed first,
-  // so no later poll cycle or master republication can recreate an
+  // so no later poll cycle can recreate an
   // object after the sweep. Callers should still stop polling and let
   // the poll loop exit before calling this, so an in-flight segment
   // copy cannot land after the sweep.
@@ -1271,7 +1250,7 @@ export class PlaylistSession {
   }
 
   async deletePublishedObjects({ sweep, attempts, retryDelayMs }) {
-    // Let background retention deletes and a master republication settle
+    // Let background retention deletes and the sole master write settle
     // first, so nothing writes or deletes underneath the sweep. Their
     // failures are already handled where they started.
     await Promise.allSettled([this.collecting, this.masterPublication].filter(Boolean));
