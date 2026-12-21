@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseMedia } from '../hls/playlist.mjs';
 
 // One coordinated cycle for every rendition: all track playlists are
 // fetched in parallel, then the session cuts them to a common aligned
@@ -32,7 +33,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 // landing late can never overwrite a fresher playlist.
 // Delay from a cycle's start to the next cycle's start.
 export function nextPollDelayMs({ changed, segmentMs, unchangedStreak = 0,
-  advanced = null, partial = false, partialStreak = 0 }) {
+  advanced = null, partial = false, partialStreak = 0, heldOnly = false }) {
   if (!Number.isFinite(segmentMs) || segmentMs <= 0) return 1000;
   const lead = Math.min(350, segmentMs * 0.1);
   const boundary = Math.max(250, segmentMs - lead);
@@ -47,6 +48,11 @@ export function nextPollDelayMs({ changed, segmentMs, unchangedStreak = 0,
   // fast retries cover copy/fetch landing; after that, back off
   // geometrically to the boundary schedule.
   if (partial) {
+    // Held-only retry refetches just the held renditions (usually
+    // one), so a flat 500ms cadence costs heldCount*2 requests/s
+    // instead of every track; keep it for a few more retries
+    // before backing off to the boundary.
+    if (heldOnly && partialStreak <= 6) return 500;
     if (partialStreak <= 2) return 500;
     return Math.min(boundary, 500 * 2 ** (partialStreak - 2));
   }
@@ -72,6 +78,14 @@ export function failureBackoffMs(failures, segmentMs) {
   return Math.min(cap, 1000 * 2 ** Math.min(failures - 1, 5));
 }
 
+// End sequence of a media playlist, or null when unparseable.
+export function playlistEndSequence(text, url) {
+  try {
+    const media = parseMedia(text, url);
+    return media.segments.length ? media.segments.at(-1).sequence : null;
+  } catch { return null; }
+}
+
 export async function pollSession({
   session, source, readPlaylist, signal,
   onError = () => {}, onCycle = () => {},
@@ -83,7 +97,8 @@ export async function pollSession({
   const master = await readPlaylist(source, signal);
   const tracks = session.discover(master, source);
   const state = new Map(tracks.map(track => [track,
-    { last: null, pending: null, pendingSince: 0, fetchId: 0, acceptedId: 0 }]));
+    { last: null, pending: null, pendingSince: 0, fetchId: 0, acceptedId: 0,
+      maxEndSeq: null, regressions: 0 }]));
   let failures = 0;
   let unchangedStreak = 0;
   let partialStreak = 0;
@@ -95,6 +110,8 @@ export async function pollSession({
   let staticEntries = null;
   let staticAt = 0;
   let nextAt = now();
+  let prevInfo = null;
+  let heldOnly = false;
 
   // Source playlist fetches measured 0.34-0.92s for one track; the
   // old fixed 800ms deadline routinely reused a stale playlist for
@@ -129,10 +146,34 @@ export async function pollSession({
           // but never overwrites a result from a fetch started later.
           if (fetchId > entry.acceptedId) {
             entry.acceptedId = fetchId;
-            entry.last = text;
+            // Source CDN regression filter: measured 2026-12-22,
+            // every rendition's source playlist regressed by 1-2
+            // segments 10-20 times in 180s (stale edge answers),
+            // while the true edge only moves forward. Accepting a
+            // regressed playlist marks the track lagging, the
+            // others publish ahead, and recovery jumps +2/+3.
+            // Keep the high-water playlist instead; a regression
+            // that persists for 3 consecutive fetches is a genuine
+            // origin restart and is accepted for the session's
+            // restart remapping.
+            const endSeq = playlistEndSequence(text, track);
+            if (endSeq !== null && entry.maxEndSeq !== null &&
+                endSeq < entry.maxEndSeq && entry.last !== null) {
+              entry.regressions++;
+              if (entry.regressions >= 3) {
+                entry.maxEndSeq = endSeq;
+                entry.regressions = 0;
+                entry.last = text;
+              }
+            } else {
+              if (endSeq !== null)
+                entry.maxEndSeq = Math.max(entry.maxEndSeq ?? endSeq, endSeq);
+              entry.regressions = 0;
+              entry.last = text;
+            }
           }
           if (entry.pending === pending) entry.pending = null;
-          return text;
+          return entry.last ?? text;
         }, error => {
           if (entry.pending === pending) entry.pending = null;
           throw error;
@@ -182,13 +223,33 @@ export async function pollSession({
       } else {
         // Tracks proven duplicate (same audio under another label)
         // are never fetched again once the session disables them.
-        const results = await Promise.allSettled(activeTracks.map(fetchTrack));
+        // Held-only retry: after a partial publish, refetch only
+        // the held renditions and reuse the others' last playlists.
+        // Refetching every track at the partial cadence was the
+        // request multiplier; the held track is the only one whose
+        // answer can change the outcome. Only when the held set is
+        // at most half the tracks, else it saves nothing.
+        const heldSet = new Set(prevInfo?.heldSources ?? []);
+        heldOnly = Boolean(prevInfo?.partial && heldSet.size &&
+          heldSet.size <= Math.ceil(activeTracks.length / 2) &&
+          activeTracks.every(track => heldSet.has(track) ||
+            state.get(track).last !== null));
+        const fetchList = heldOnly
+          ? activeTracks.filter(track => heldSet.has(track))
+          : activeTracks;
+        const results = await Promise.allSettled(fetchList.map(fetchTrack));
         if (signal?.aborted) break;
-        entries = [];
+        const fetched = new Map();
         results.forEach((result, index) => {
-          if (result.status === 'fulfilled') entries.push([activeTracks[index], result.value]);
-          else onError({ track: activeTracks[index], error: result.reason, failures: failures + 1 });
+          if (result.status === 'fulfilled') fetched.set(fetchList[index], result.value);
+          else onError({ track: fetchList[index], error: result.reason, failures: failures + 1 });
         });
+        entries = [];
+        for (const track of activeTracks) {
+          if (fetched.has(track)) entries.push([track, fetched.get(track)]);
+          else if (heldOnly && state.get(track).last !== null)
+            entries.push([track, state.get(track).last]);
+        }
         if (!entries.length) throw results[0].reason;
       }
       changed = await session.updateAll(entries);
@@ -203,6 +264,7 @@ export async function pollSession({
       unchangedStreak = changed && info?.advanced && !info?.partial
         ? 0 : unchangedStreak + 1;
       partialStreak = info?.partial ? partialStreak + 1 : 0;
+      prevInfo = info ?? null;
       onCycle({ changed, tracks: entries.map(([track]) => track) });
     } catch (error) {
       if (signal?.aborted) break;
@@ -214,7 +276,7 @@ export async function pollSession({
     const period = periodMs ?? nextPollDelayMs(
       { changed, segmentMs, unchangedStreak, partialStreak,
         advanced: info ? info.advanced : null,
-        partial: Boolean(info?.partial) });
+        partial: Boolean(info?.partial), heldOnly });
     // Failure backoff is capped at one segment period once the
     // session is publishing: the old 1/2/4/8/16/30s ladder turned a
     // single transient copy failure into a 7-13s publish freeze.

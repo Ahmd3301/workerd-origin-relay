@@ -332,8 +332,11 @@ export class PlaylistSession {
     // period behind a partial publish. The scheduler must retry
     // quickly until every core rendition is at the candidate edge.
     this.lastPublishInfo = { changed: false, advanced: false,
-      partial: false, heldCore: 0, candidateEnd: null,
+      partial: false, heldCore: 0, heldSources: [], candidateEnd: null,
       publishedEnd: null };
+    // First-seen time per lagging core track, for the bounded
+    // publish-ahead cap below.
+    this.heldSince = new Map();
     this.collecting = null;
     // Audio renditions proven duplicate by content fingerprint are
     // dropped from the sole master and never fetched/copied again:
@@ -354,7 +357,7 @@ export class PlaylistSession {
     return Math.min(2000, Math.max(700, refDuration * 500));
   }
 
-  // Fresh = its source edge is within 1.5 segment durations of the
+  // Fresh = its source edge is within 2.5 segment durations of the
   // freshest core edge. Measured on the new origin (70s, audio vs
   // video): edges stay within one segment, update times offset by
   // up to ~2s, per-track update gaps 1.9-5.7s, occasional +2 jumps
@@ -508,7 +511,7 @@ export class PlaylistSession {
       // rendition publishes ahead of it; a truly stale track is
       // excluded instead of holding every rendition.
       const fresh = this.freshEnds(coreList.map(({ track, media }) =>
-        ({ source: track.source, end: media.segments.at(-1).sequence })), 1.5);
+        ({ source: track.source, end: media.segments.at(-1).sequence })), 2.5);
       const commonEnd = Math.min(...(fresh.length ? fresh : coreEnds));
       const commonStart = commonEnd - capacity + 1;
       selections = parsed.map(({ media }) => media.segments.filter(segment =>
@@ -588,7 +591,7 @@ export class PlaylistSession {
       // hold the edge for extra cycles, too narrow excluded a
       // normally-behind video track forever once it had been the
       // freshest during the other track's stall.
-      const fresh = this.freshEnds(timedEntries, refDuration * 1.5);
+      const fresh = this.freshEnds(timedEntries, refDuration * 2.5);
       const commonEnd = Math.min(...(fresh.length ? fresh : timedEnds));
       const commonStart = commonEnd - capacity * refDuration;
       // timelineOrigin is stable for the session. It used to reset
@@ -802,6 +805,36 @@ export class PlaylistSession {
       return publishedStart === null ? selected
         : selected.filter(segment => segment.sequence >= publishedStart);
     });
+    // Bounded publish-ahead cap: a ready core track that is lagging
+    // (stale source edge, slow copy) must not be left more than one
+    // segment behind the others, or an ABR switch to it jumps
+    // backwards. Trim the candidate edge to held+1 for at most two
+    // segment periods; after that the held track is treated as
+    // genuinely stuck and the others are released, so one dead
+    // rendition can never freeze the channel. Measured 2026-12-22:
+    // source edge spread was >=2 segments in 23% of cycles and the
+    // published spread >=1 in ~47%, with the lagging rendition
+    // varying (720p most often, 360p no more than the rest).
+    const nowMsCap = this.now();
+    let capEnd = candidateEnd;
+    parsed.forEach(({ track }, i) => {
+      const publishedEnd = track.publisher.publishedEndSequence;
+      const isHeld = track.kind !== 'subtitles' && track.ready &&
+        publishedEnd !== null &&
+        (lagging[i] || endSequenceOf(selections[i]) < candidateEnd);
+      if (!isHeld) { this.heldSince.delete(track.source); return; }
+      if (!this.heldSince.has(track.source))
+        this.heldSince.set(track.source, nowMsCap);
+      if (nowMsCap - this.heldSince.get(track.source) <=
+          refDuration * 2000)
+        capEnd = Math.min(capEnd, publishedEnd + 1);
+    });
+    if (capEnd < candidateEnd) {
+      selections = selections.map(selected =>
+        selected.filter(segment => segment.sequence <= capEnd));
+      candidateEnd = Math.max(...coreIndices
+        .map(i => endSequenceOf(selections[i]) ?? -Infinity));
+    }
     const targetEnd = candidateEnd;
     const publishable = parsed.map(({ track }, i) => {
       const selected = selections[i];
@@ -825,6 +858,7 @@ export class PlaylistSession {
       }
       this.lastPublishInfo = { changed: false, advanced: false,
         partial: true, heldCore: heldCore.length,
+        heldSources: heldCore.map(i => parsed[i].track.source),
         candidateEnd, publishedEnd: this.publishedEndSequence };
       return false;
     }
@@ -941,6 +975,7 @@ export class PlaylistSession {
     if (!prepared.length) {
       this.lastPublishInfo = { changed: false, advanced: false,
         partial: true, heldCore: coreIndices.length,
+        heldSources: coreIndices.map(i => parsed[i].track.source),
         candidateEnd: targetEnd, publishedEnd: this.publishedEndSequence };
       // Nothing could publish: surface the error so the poll loop
       // backs off (capped at one segment period) instead of retrying
@@ -1050,6 +1085,7 @@ export class PlaylistSession {
       partial: heldReadyCore.length > 0 ||
         (this.publishedEndSequence ?? -Infinity) < targetEnd,
       heldCore: heldReadyCore.length,
+      heldSources: heldReadyCore.map(i => parsed[i].track.source),
       candidateEnd: targetEnd,
       publishedEnd: this.publishedEndSequence,
     };
