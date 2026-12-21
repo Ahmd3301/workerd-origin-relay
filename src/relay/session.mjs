@@ -322,6 +322,16 @@ export class PlaylistSession {
     const renditionByUri = new Map(this.master.renditions
       .filter(r => r.uri).map(r => [r.uri, r]));
     const variantUris = new Set(this.master.variants.map(v => v.uri));
+    // Copy concurrency derived from the source: one critical copy
+    // plus one prefetch per track actually present (variants +
+    // renditions counted from this master), bounded only to protect
+    // runner memory. A fixed 8 starved a 5-quality + 4-audio source
+    // (9 tracks) and wasted a 2-track one.
+    const trackCount = urls.length;
+    this.copyLimiter.setLimit?.(Math.min(32, Math.max(8, trackCount * 2)));
+    this.trackCount = trackCount;
+    this.qualityCount = this.master.variants.length;
+    this.audioCount = this.master.renditions.filter(r => r.attrs.TYPE === 'AUDIO').length;
     urls.forEach((source, index) => {
       const key = `${this.baseKey}/track-${index}.m3u8`;
       const rendition = renditionByUri.get(source);
