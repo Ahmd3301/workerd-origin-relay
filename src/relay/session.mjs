@@ -33,6 +33,56 @@ export function startOffsetSeconds(refDuration, windowDuration) {
   return offset;
 }
 
+// Smart publish smoothing. The origin delivers segments in batches
+// (measured 2026-12-22: per-track update gaps 1.9-5.7s at 3.84s
+// segments, +2/+3 jumps, published gaps to 10s before the 2s
+// playlist cache). Publishing a batch whole makes players jump;
+// holding every segment a fixed period would pay that latency
+// forever. Instead: segments are always copied immediately, only
+// the playlist release is paced, and only when a batch actually
+// arrived (candidate edge more than one segment past published).
+// One segment releases now; the rest release at an interval of
+// 0.9 segment periods divided by the backlog, so the last held
+// segment waits at most 0.9 periods (under the one-segment cap
+// Ahmed settled) and a large backlog catches up gradually instead
+// of in one jump. A regular single-segment advance is never held,
+// and after a batch drains the pace state clears, so no permanent
+// delay remains. All numbers derive from the source segment
+// duration; nothing is assumed about track counts.
+export function pacedRelease({ publishedEnd, candidateEnd, nowMs,
+  refDuration, state }) {
+  const clear = { releaseEnd: candidateEnd, heldEnd: null,
+    nextReleaseAt: null, releaseInMs: null, paced: false,
+    intervalMs: null };
+  if (publishedEnd === null || !Number.isFinite(candidateEnd) ||
+      candidateEnd <= publishedEnd ||
+      !Number.isFinite(refDuration) || refDuration <= 0) return clear;
+  const advance = candidateEnd - publishedEnd;
+  const heldEnd = state?.heldEnd ?? null;
+  const nextReleaseAt = state?.nextReleaseAt ?? null;
+  // Regular advance with no held backlog: release immediately.
+  if (advance === 1 && (heldEnd === null || candidateEnd > heldEnd)) {
+    return clear;
+  }
+  // The held segment itself, before its release time: hold.
+  if (nextReleaseAt !== null && nowMs < nextReleaseAt) {
+    return { releaseEnd: publishedEnd, heldEnd: candidateEnd,
+      nextReleaseAt, releaseInMs: nextReleaseAt - nowMs, paced: true,
+      intervalMs: state?.intervalMs ?? null };
+  }
+  if (advance === 1) return clear; // held segment, release time reached
+  const backlog = advance - 1;
+  // The interval is fixed when the batch arrives and kept for the
+  // whole batch: recomputing it as the backlog shrinks would stretch
+  // the last segment's wait past the one-period cap (+3 would wait
+  // 0.45 + 0.9 periods). A new segment arriving mid-batch extends
+  // heldEnd but keeps the cadence, so catch-up stays gradual.
+  const intervalMs = state?.intervalMs ?? refDuration * 900 / backlog;
+  return { releaseEnd: publishedEnd + 1, heldEnd: candidateEnd,
+    nextReleaseAt: nowMs + intervalMs, releaseInMs: intervalMs,
+    paced: true, intervalMs };
+}
+
 function liveStartValue(refDuration, windowDuration, overrideSeconds, extraSeconds = 0) {
   let offset = Number.isFinite(overrideSeconds) && overrideSeconds > 0
     ? overrideSeconds : startOffsetSeconds(refDuration, windowDuration);
@@ -318,7 +368,7 @@ export class PlaylistSession {
     this.sequenceOffset = 0;
     this.lastTrackError = null;
     this.stats = { advances: 0, regressionsHeld: 0, laggingHolds: 0,
-      copyDeadlineHolds: 0, copyFailures: 0, restartsRemapped: 0,
+      copyDeadlineHolds: 0, copyFailures: 0, pacedHolds: 0, pacedReleases: 0, restartsRemapped: 0,
       maxPublishGapMs: 0, partialPublishes: 0, noAdvancePublishes: 0 };
     // Detail of the most recent updateAll() for the poll scheduler:
     // a playlist body can change without the live edge advancing
@@ -337,6 +387,9 @@ export class PlaylistSession {
     // First-seen time per lagging core track, for the bounded
     // publish-ahead cap below.
     this.heldSince = new Map();
+    // Smart-smoothing pace state (see pacedRelease).
+    this.paceState = { heldEnd: null, nextReleaseAt: null };
+    this.paceInfo = null;
     this.collecting = null;
     // Audio renditions proven duplicate by content fingerprint are
     // dropped from the sole master and never fetched/copied again:
@@ -835,6 +888,49 @@ export class PlaylistSession {
       candidateEnd = Math.max(...coreIndices
         .map(i => endSequenceOf(selections[i]) ?? -Infinity));
     }
+    // Smart smoothing: copy every candidate segment immediately,
+    // but pace the playlist release when the origin delivered a
+    // batch. Virtual-live VOD is already paced by its wall-clock
+    // position, so it is never held here.
+    this.paceInfo = null;
+    // A multi-segment candidate arriving on a fast retry cycle
+    // (< half a period after the last advance) is catch-up of a
+    // held rendition, not a source batch: pacing it would delay
+    // recovery. Batches arrive a period or more after the last
+    // advance, and an already-active pace always continues.
+    const paceActive = this.paceState.nextReleaseAt !== null;
+    const sinceAdvanceMs = this.lastAdvanceAt === null
+      ? Infinity : this.now() - this.lastAdvanceAt;
+    if (!this.vodMode && this.publishedEndSequence !== null &&
+        candidateEnd > this.publishedEndSequence &&
+        // A jump replacing the whole window (engine paused, source
+        // restarted far ahead) cannot be smoothed: the old window
+        // is gone and holding would only delay recovery.
+        candidateEnd - this.publishedEndSequence < capacity &&
+        (paceActive || sinceAdvanceMs >= refDuration * 500)) {
+      const pace = pacedRelease({
+        publishedEnd: this.publishedEndSequence, candidateEnd,
+        nowMs: this.now(), refDuration, state: this.paceState });
+      this.paceState = { heldEnd: pace.heldEnd,
+        nextReleaseAt: pace.nextReleaseAt, intervalMs: pace.intervalMs };
+      this.paceInfo = pace;
+      if (pace.paced) {
+        if (pace.releaseEnd > this.publishedEndSequence)
+          this.stats.pacedReleases++;
+        else this.stats.pacedHolds++;
+      }
+      if (pace.releaseEnd < candidateEnd) {
+        parsed.forEach(({ track }, i) => {
+          selections[i]
+            .filter(segment => segment.sequence > pace.releaseEnd)
+            .forEach(segment => track.publisher
+              .copySegment(segment, { priority: 1 }).catch(() => {}));
+        });
+        selections = selections.map(selected =>
+          selected.filter(segment => segment.sequence <= pace.releaseEnd));
+        candidateEnd = pace.releaseEnd;
+      }
+    }
     const targetEnd = candidateEnd;
     const publishable = parsed.map(({ track }, i) => {
       const selected = selections[i];
@@ -859,7 +955,9 @@ export class PlaylistSession {
       this.lastPublishInfo = { changed: false, advanced: false,
         partial: true, heldCore: heldCore.length,
         heldSources: heldCore.map(i => parsed[i].track.source),
-        candidateEnd, publishedEnd: this.publishedEndSequence };
+        candidateEnd, publishedEnd: this.publishedEndSequence,
+        paced: Boolean(this.paceInfo?.paced),
+        releaseInMs: this.paceInfo?.releaseInMs ?? null };
       return false;
     }
 
@@ -1088,6 +1186,10 @@ export class PlaylistSession {
       heldSources: heldReadyCore.map(i => parsed[i].track.source),
       candidateEnd: targetEnd,
       publishedEnd: this.publishedEndSequence,
+      paced: Boolean(this.paceInfo?.paced &&
+        (this.paceInfo.heldEnd ?? -Infinity) >
+          (this.publishedEndSequence ?? -Infinity)),
+      releaseInMs: this.paceInfo?.releaseInMs ?? null,
     };
     if (this.lastPublishInfo.partial) this.stats.partialPublishes++;
     if (changed && !advanced) this.stats.noAdvancePublishes++;
