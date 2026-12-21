@@ -31,7 +31,7 @@ async function simulate({ memory }) {
   return { usage, sent, storage, playlistStore, uuid };
 }
 
-test('perfection: 681 Class A model, memory playlists halve it', async () => {
+test('perfection: playlists publish to R2 behind CDN, counted by kind', async () => {
   const before = await simulate({ memory: false });
   const b = before.usage.snapshot().counters.r2;
   assert.equal(b.classA, 681);
@@ -41,28 +41,18 @@ test('perfection: 681 Class A model, memory playlists halve it', async () => {
   assert.equal(b.byKind.delete, 1); // free, counted separately
   assert.equal(b.free, 1);
 
-  const after = await simulate({ memory: true });
-  const a = after.usage.snapshot().counters.r2;
-  assert.equal(a.classA, 341); // 340 segments + 1 master heartbeat
-  assert.equal(a.byKind.playlist, 0);
-  assert.equal(a.byKind.segment, 340);
-  assert.ok(a.classA / b.classA < 0.51, `ratio ${a.classA / b.classA}`);
-  // 3h match extrapolation at the same rate (68 cycles = 261s of media)
-  const perHour = a.classA / (68 * 3.84) * 3600;
-  // steady state: 5 tracks x 937.5 seg/h x 3h = 14062 + master republish
-  assert.ok(perHour * 3 < 14500, `3h Class A ${Math.round(perHour * 3)}`);
-  // Playlist is in memory and master points at the relay endpoint.
-  assert.match(after.playlistStore.get(`hls-test/${after.uuid}/track-0.m3u8`).text,
-    /MEDIA-SEQUENCE:67/);
+  // Policy (Ahmed, 2026-12-21): tunnel is bot<->relay control only;
+  // master, track playlists and segments all live in R2 behind the
+  // CDN domain, so playlist Puts are back and counted honestly.
   assert.equal(
-    after.storage.playlistUrl(`hls-test/${after.uuid}/track-0.m3u8`),
-    `https://tunnel.example.test/hls-playlist/hls-test/${after.uuid}/track-0.m3u8`);
+    before.storage.playlistUrl(`hls-test/${before.uuid}/track-0.m3u8`),
+    `https://cdn.example.test/hls-test/${before.uuid}/track-0.m3u8`);
   assert.equal(
-    after.storage.playlistUrl(`hls-test/${after.uuid}/master.m3u8`),
-    `https://cdn.example.test/hls-test/${after.uuid}/master.m3u8`);
+    before.storage.playlistUrl(`hls-test/${before.uuid}/master.m3u8`),
+    `https://cdn.example.test/hls-test/${before.uuid}/master.m3u8`);
 });
 
-test('perfection: relay serves memory playlists read-only, 404 otherwise', async () => {
+test('perfection: tunnel never serves playlists to viewers (404)', async () => {
   const uuid = '123e4567-e89b-12d3-a456-426614174000';
   const playlistStore = new Map([[`hls-test/${uuid}/track-2.m3u8`,
     { text: '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9\n', at: Date.now() }]]);
@@ -75,9 +65,7 @@ test('perfection: relay serves memory playlists read-only, 404 otherwise', async
   try {
     const base = `http://127.0.0.1:${server.address().port}`;
     const res = await fetch(`${base}/hls-playlist/hls-test/${uuid}/track-2.m3u8`);
-    assert.equal(res.status, 200);
-    assert.match(res.headers.get('cache-control'), /max-age=2/);
-    assert.match(await res.text(), /MEDIA-SEQUENCE:9/);
+    assert.equal(res.status, 404);
     assert.equal((await fetch(`${base}/hls-playlist/hls-test/${uuid}/track-9.m3u8`)).status, 404);
     assert.equal((await fetch(`${base}/hls-playlist/../../etc/passwd`)).status, 404);
   } finally {

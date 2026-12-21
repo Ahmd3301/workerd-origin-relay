@@ -272,17 +272,11 @@ export function createRelayServer({
       // behind and the two sessions never overlap.
       await stopEntry(existing);
     }
-    // Optional in-memory playlist serving: the bot passes this
-    // relay's public (tunnel) origin as playlistBase; track playlists
-    // are then served from memory by GET /hls-playlist/... and never
-    // Put to R2. Absent/invalid -> previous R2 playlist publishing.
-    let playlistBase = null;
-    if (typeof body.playlistBase === 'string') {
-      try {
-        const u = new URL(body.playlistBase);
-        if (u.protocol === 'https:' && !u.username && !u.password) playlistBase = u.origin;
-      } catch { playlistBase = null; }
-    }
+    // The tunnel is control-only (bot commands). Master, track
+    // playlists and segments are published to R2 behind the CDN
+    // domain, so any playlistBase a caller sends is ignored and
+    // playlists are never served from relay memory to viewers.
+    const playlistBase = null;
     try {
       const session = await startHls({
         id,
@@ -292,7 +286,7 @@ export function createRelayServer({
         referer: cleanHeaderValue(body.rf),
         capacity,
         usage,
-        playlistStore: playlistBase ? playlistStore : null,
+        playlistStore: null,
         playlistBase,
       });
       const entry = { source: target.href, session, state: 'starting', error: null };
@@ -311,21 +305,6 @@ export function createRelayServer({
     const url = new URL(req.url, 'http://127.0.0.1');
     try {
       if (url.pathname === '/health' && req.method === 'GET') return sendText(res, 200, 'ok');
-      // Read-only in-memory track playlists. The unguessable session
-      // uuid in the path is the capability; no source URL, key, or
-      // other route is exposed here. 2s cache matches the domain
-      // playlist TTL players already tolerate.
-      if (url.pathname.startsWith('/hls-playlist/') && (req.method === 'GET' || req.method === 'HEAD')) {
-        const key = decodeURIComponent(url.pathname.slice('/hls-playlist/'.length));
-        const entry = /^hls-test\/[0-9a-f-]{36}\/track-\d+\.m3u8$/.test(key)
-          ? playlistStore.get(key) : null;
-        if (!entry) return sendText(res, 404, 'not found');
-        res.writeHead(200, { ...CORS_HEADERS,
-          'content-type': 'application/vnd.apple.mpegurl',
-          'cache-control': 'public, max-age=2',
-          'content-length': Buffer.byteLength(entry.text) });
-        return res.end(req.method === 'HEAD' ? undefined : entry.text);
-      }
       if (req.method === 'OPTIONS') { res.writeHead(204, CORS_HEADERS); return res.end(); }
       const authed = keyMatches(relayKey, req.headers['x-relay-key']);
       if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
