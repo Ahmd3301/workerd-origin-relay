@@ -170,7 +170,7 @@ test('hls engine: session limit and invalid id', async () => {
   });
 });
 
-test('hls usage: stream start/name/requests survive ensure, reset on replace, stop freezes', async () => {
+test('hls usage: stream start/name/requests survive ensure, reset on replace, delete removes', async () => {
   const { createUsage } = await import('../src/usage.mjs');
   let t = Date.parse('2026-12-21T11:12:00Z');
   const usage = createUsage({ now: () => t, env: { GITHUB_RUN_ID: '123' } });
@@ -239,7 +239,9 @@ test('hls usage: stream start/name/requests survive ensure, reset on replace, st
     assert.equal((await fetch(`${base}/hls?id=zzzzz`, { method: 'DELETE', headers })).status, 200);
     t += 60_000;
     snap = await (await fetch(`${base}/usage`, { headers: { 'x-relay-key': KEY } })).json();
-    assert.equal(snap.streams[0].state, 'stopped');
-    assert.equal(snap.streams[0].uptimeSec, 10);
+    // Off/delete removes the per-stream row at once (it used to hang
+    // as stopped forever); session totals keep its counters.
+    assert.deepEqual(snap.streams, []);
+    assert.ok(snap.counters.engine.playlists >= 2);
   });
 });

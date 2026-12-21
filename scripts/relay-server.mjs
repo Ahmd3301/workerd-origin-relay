@@ -231,6 +231,20 @@ export function createRelayServer({
   // longer restrict targets (see isPrivateHost above).
   void upstreamHosts; void originHosts;
   const hlsSessions = new Map(); // id -> { source, session, state, error }
+  // Dead-source backoff per channel: a session that errors (expired
+  // signed URL, source 403) must not restart on every bot ensure
+  // (~45s) forever, hanging in the list and hammering the source.
+  // Cooldown doubles per consecutive failure, 180s -> 300s cap; a
+  // changed source/window (new sessionKey) or a DELETE clears it, so
+  // Ahmed fixing the link retries immediately.
+  const hlsFailures = new Map(); // id -> { count, retryAtMs, sessionKey }
+  function noteHlsFailure(id, sessionKey, ranMs) {
+    const prev = hlsFailures.get(id);
+    const count = ranMs > 300000 || !prev || prev.sessionKey !== sessionKey
+      ? 1 : prev.count + 1;
+    const delayMs = Math.min(300000, 90000 * 2 ** count);
+    hlsFailures.set(id, { count, sessionKey, retryAtMs: now() + delayMs });
+  }
 
   async function handleRelay(req, res, url) {
     const streamId = /^[A-Za-z0-9_-]{1,64}$/.test(url.searchParams.get('sid') || '')
@@ -295,6 +309,8 @@ export function createRelayServer({
         ? Math.max(0, Math.round((now() - entry.startedAtMs) / 1000)) : null,
       masterUrl: entry.session.masterUrl,
       ...(entry.error ? { error: entry.error } : {}),
+      ...(entry.state === 'error' && hlsFailures.get(id)?.retryAtMs > now()
+        ? { retryInSec: Math.ceil((hlsFailures.get(id).retryAtMs - now()) / 1000) } : {}),
     };
   }
 
@@ -333,11 +349,19 @@ export function createRelayServer({
       usage.streamSeen(id, { name: existing.name, state: hlsStatus(existing) });
       return sendJson(res, 200, hlsView(id, existing));
     }
+    if (existing && existing.sessionKey === sessionKey && existing.state === 'error') {
+      const failure = hlsFailures.get(id);
+      if (failure && failure.sessionKey === sessionKey && now() < failure.retryAtMs) {
+        if (name) existing.name = name;
+        return sendJson(res, 200, hlsView(id, existing));
+      }
+    }
     if (!existing && hlsSessions.size >= maxHlsSessions) {
       return sendJson(res, 429, { error: 'hls_session_limit', limit: maxHlsSessions });
     }
     if (existing) {
       hlsSessions.delete(id);
+      if (existing.sessionKey !== sessionKey) hlsFailures.delete(id);
       // Wait (bounded) for the old session's R2 cleanup before the
       // replacement starts, so a replaced channel leaves nothing
       // behind and the two sessions never overlap.
@@ -371,6 +395,7 @@ export function createRelayServer({
         () => {
           if (hlsSessions.get(id) === entry && entry.state === 'starting') {
             entry.state = 'stopped';
+            hlsFailures.delete(id);
             usage.streamStop(id, 'stopped');
           }
         },
@@ -378,12 +403,22 @@ export function createRelayServer({
           if (hlsSessions.get(id) === entry) {
             entry.state = 'error';
             entry.error = error.message;
+            noteHlsFailure(id, sessionKey, now() - startedAtMs);
             usage.streamStop(id, 'error');
           }
         },
       );
       return sendJson(res, 202, hlsView(id, entry));
     } catch (error) {
+      // Keep the failure as an error entry so the backoff above can
+      // hold off blind restarts and DELETE can clear it like any
+      // other session, instead of vanishing and retrying every ensure.
+      noteHlsFailure(id, sessionKey, 0);
+      hlsSessions.set(id, {
+        source: target.href, sessionKey, state: 'error', error: error.message,
+        name, startedAtMs,
+        session: { masterUrl: null, ready: false, done: Promise.resolve(), stop() {} },
+      });
       usage.streamStop(id, 'error');
       return sendJson(res, 502, { error: 'hls_start_failed', detail: error.message });
     }
@@ -433,14 +468,15 @@ export function createRelayServer({
             // only reports that R2 deletion outlived the stop bound
             // and is finishing in the background.
             const settled = entry ? await stopEntry(entry) : true;
-            if (entry) usage.streamStop(id, 'stopped');
+            hlsFailures.delete(id);
+            usage.streamRemove(id);
             return sendJson(res, 200, { id, status: 'stopped',
               ...(settled ? {} : { cleanup: 'pending' }) });
           }
           const entries = [...hlsSessions.entries()];
           hlsSessions.clear();
           const settled = await Promise.all(entries.map(([, entry]) => stopEntry(entry)));
-          for (const [sid] of entries) usage.streamStop(sid, 'stopped');
+          for (const [sid] of entries) { hlsFailures.delete(sid); usage.streamRemove(sid); }
           return sendJson(res, 200, { status: 'stopped',
             ...(settled.every(Boolean) ? {} : { cleanup: 'pending' }) });
         }

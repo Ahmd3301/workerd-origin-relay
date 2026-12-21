@@ -449,6 +449,15 @@ export function createUsage({
     streamState(id, state, options = {}) {
       this.streamSeen(id, { ...options, state });
     },
+    // A deleted/switched-off stream leaves the per-stream list at
+    // once instead of hanging there as stopped forever; session
+    // totals keep its counters.
+    streamRemove(id) {
+      guard(() => {
+        const clean = cleanStreamId(id);
+        if (clean) streams.delete(clean);
+      });
+    },
     streamStop(id, state = 'stopped') {
       guard(() => {
         const record = streamRecord(id);
