@@ -6,6 +6,7 @@
 // wrapped, the interval is unref'd, and after repeated sampler failures
 // the sampler disables itself silently. Set USAGE_ENABLED=0 to disable.
 import { readFile as fsReadFile, readdir as fsReaddir } from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const CLK_TCK = 100; // Linux USER_HZ on the runner images we target.
 const SECTOR = 512;
@@ -43,16 +44,36 @@ export function parseMeminfo(text) {
   return { totalBytes: total, usedBytes: available === null ? null : total - available };
 }
 
-export function parseNetDev(text) {
-  let rx = 0, tx = 0, seen = false;
+// Default-route interface from /proc/net/route (destination 00000000,
+// lowest metric wins). Summing every non-lo interface double-counted
+// traffic on runners where two interfaces (e.g. eth0 + a veth/docker
+// bridge) carry the same packets: the field report showed net totals
+// 2.08x the bytes the engine+relay actually moved. Count ONE
+// interface: the default route's, else the busiest non-lo one.
+export function parseDefaultRouteIface(text) {
+  let best = null;
+  for (const line of String(text || '').split('\n').slice(1)) {
+    const f = line.trim().split(/\s+/);
+    if (f.length < 8 || f[1] !== '00000000') continue;
+    const metric = Number(f[6]);
+    if (Number.isNaN(metric)) continue;
+    if (!best || metric < best.metric) best = { iface: f[0], metric };
+  }
+  return best?.iface ?? null;
+}
+
+export function parseNetDev(text, preferredIface = null) {
+  let best = null;
   for (const line of String(text || '').split('\n').slice(2)) {
     const m = line.match(/^\s*([^:]+):\s*(.*)$/);
     if (!m || m[1].trim() === 'lo') continue;
     const fields = m[2].trim().split(/\s+/).map(Number);
     if (fields.length < 9 || Number.isNaN(fields[0]) || Number.isNaN(fields[8])) continue;
-    rx += fields[0]; tx += fields[8]; seen = true;
+    const entry = { iface: m[1].trim(), rxBytes: fields[0], txBytes: fields[8] };
+    if (preferredIface && entry.iface === preferredIface) return entry;
+    if (!best || entry.rxBytes + entry.txBytes > best.rxBytes + best.txBytes) best = entry;
   }
-  return seen ? { rxBytes: rx, txBytes: tx } : null;
+  return best;
 }
 
 const WHOLE_DISK = /^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+|mmcblk\d+)$/;
@@ -110,7 +131,8 @@ export function createUsage({
   const counters = {
     relay: { requests: 0, errors: 0, bytes: 0 },
     engine: { playlists: 0, segments: 0, bytes: 0, errors: 0 },
-    r2: { classA: 0, classB: 0, free: 0, other: 0, logical: 0, attempts: 0, byOp: {} },
+    r2: { classA: 0, classB: 0, free: 0, other: 0, logical: 0, attempts: 0, byOp: {},
+      byKind: { segment: 0, playlist: 0, master: 0, delete: 0, list: 0, other: 0 } },
   };
   const recent = new RingBuffer(120);   // 10 min at 5s
   const session = new RingBuffer(360);  // 6 h at 60s
@@ -127,6 +149,10 @@ export function createUsage({
   let lastSessionPushMs = 0;
 
   const guard = fn => { try { if (enabled) fn(); } catch { /* never throw into data path */ } };
+  // Carries the logical R2 kind (segment/playlist/master/delete/list)
+  // across the SDK retry loop so every real attempt is attributed to
+  // exactly one kind, even under concurrent sends.
+  const r2KindStore = new AsyncLocalStorage();
 
   async function readProc(pidToRead) {
     try {
@@ -152,8 +178,9 @@ export function createUsage({
     try {
       const t = now();
       const read = async path => { try { return await readFile(path); } catch { return null; } };
-      const [statText, memText, netText, diskText, procEntries] = await Promise.all([
+      const [statText, memText, netText, routeText, diskText, procEntries] = await Promise.all([
         read('/proc/stat'), read('/proc/meminfo'), read('/proc/net/dev'),
+        read('/proc/net/route'),
         read('/proc/diskstats'), readdir('/proc').catch(() => null),
       ]);
       const pids = (procEntries || []).filter(e => /^\d+$/.test(e));
@@ -171,7 +198,7 @@ export function createUsage({
 
       const cpu = statText ? parseProcStat(statText) : null;
       const mem = memText ? parseMeminfo(memText) : null;
-      const net = netText ? parseNetDev(netText) : null;
+      const net = netText ? parseNetDev(netText, routeText ? parseDefaultRouteIface(routeText) : null) : null;
       const disk = diskText ? parseDiskstats(diskText) : null;
       if (!cpu && !mem && !net && !disk && !procEntries) throw new Error('no /proc data');
 
@@ -279,6 +306,7 @@ export function createUsage({
           free: counters.r2.free, other: counters.r2.other,
           retries: Math.max(0, counters.r2.attempts - counters.r2.logical),
           byOp: { ...counters.r2.byOp },
+          byKind: { ...counters.r2.byKind },
         },
       },
     };
@@ -311,12 +339,21 @@ export function createUsage({
     engineError() { guard(() => { counters.engine.errors += 1; }); },
     // One logical R2 operation (before SDK retries).
     r2Logical() { guard(() => { counters.r2.logical += 1; }); },
+    // Run fn with the logical kind attached, so SDK-retry attempts
+    // counted by middleware inherit it. No-op wrapper when disabled.
+    withR2Kind(kind, fn) {
+      if (!enabled) return fn();
+      return r2KindStore.run(kind || 'other', fn);
+    },
+    currentR2Kind() { try { return r2KindStore.getStore() ?? null; } catch { return null; } },
     // One real HTTP attempt (after the SDK retry layer).
-    r2Attempt(op) {
+    r2Attempt(op, kind = null) {
       guard(() => {
         counters.r2.attempts += 1;
         counters.r2[classifyR2(op)] += 1;
         counters.r2.byOp[op] = (counters.r2.byOp[op] || 0) + 1;
+        const k = kind && kind in counters.r2.byKind ? kind : 'other';
+        counters.r2.byKind[k] += 1;
       });
     },
     // Buffer sizes, for the overhead report/tests.

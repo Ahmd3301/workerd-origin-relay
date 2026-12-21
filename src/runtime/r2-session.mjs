@@ -36,7 +36,7 @@ async function readObject(url, signal, headers, fetchImpl) {
   return { body: Buffer.concat(chunks), length: size, contentType };
 }
 
-export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage }) {
+export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null }) {
   if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
   const objectClient = client ?? new S3Client({
@@ -50,14 +50,14 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, r
   try {
     if (usage?.enabled && objectClient.middlewareStack && !objectClient.__usageCounted) {
       objectClient.middlewareStack.add(next => async args => {
-        try { usage.r2Attempt(Array.isArray(args.schema) ? args.schema[2] : 'Unknown'); } catch { /* ignore */ }
+        try { usage.r2Attempt(Array.isArray(args.schema) ? args.schema[2] : 'Unknown', usage.currentR2Kind?.() ?? null); } catch { /* ignore */ }
         return next(args);
       }, { step: 'deserialize', priority: 'low', name: 'usage-attempt-counter' });
       objectClient.__usageCounted = true;
       countAttempts = false;
     }
   } catch { countAttempts = true; }
-  const storage = new R2Storage({ client: objectClient, bucket, publicBase, usage, countAttempts,
+  const storage = new R2Storage({ client: objectClient, bucket, publicBase, usage, countAttempts, playlistStore, playlistBase,
     readSource: async url => {
       try {
         const result = await readObject(url, signal, headers, fetchImpl);
@@ -74,6 +74,8 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 7, r
   let closing = null;
   return {
     session,
+    baseKey,
+    playlistStore,
     masterUrl: storage.publicUrl(`${baseKey}/master.m3u8`),
     run(source, options = {}) {
       started = true;

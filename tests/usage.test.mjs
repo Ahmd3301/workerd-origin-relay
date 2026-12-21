@@ -22,7 +22,7 @@ test('usage: /proc parsers from fixtures', () => {
     '    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0',
     '  eth0: 1000 1 0 0 0 0 0 0 2000 1 0 0 0 0 0 0',
   ].join('\n'));
-  assert.deepEqual(net, { rxBytes: 1000, txBytes: 2000 });
+  assert.deepEqual(net, { iface: 'eth0', rxBytes: 1000, txBytes: 2000 });
   const disk = parseDiskstats('   8       0 sda 1 0 100 0 1 0 200 0 0 0 0\n   8       1 sda1 1 0 999 0 1 0 999 0 0 0 0\n');
   assert.deepEqual(disk, { readBytes: 100 * 512, writeBytes: 200 * 512 });
   const pid = parsePidStat('123 (node) S 1 2 3 4 5 6 7 8 9 10 300 100 0 0 20 0 1 0 0 0 250');
