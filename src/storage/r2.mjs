@@ -3,7 +3,7 @@ import { PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command, DeleteObje
 // The caller supplies the object-store client and the source reader.
 export class R2Storage {
   constructor({ client, bucket, publicBase, readSource, usage, countAttempts = true,
-    playlistStore = null, playlistBase = null }) {
+    playlistStore = null, playlistBase = null, streamId = null }) {
     this.client = client;
     this.bucket = bucket;
     this.publicBase = new URL(publicBase.endsWith('/') ? publicBase : publicBase + '/');
@@ -19,6 +19,7 @@ export class R2Storage {
     // domain, and the tunnel is control-only.
     this.playlistStore = playlistStore;
     this.playlistBase = playlistBase ? String(playlistBase).replace(/\/+$/, '') : null;
+    this.streamId = streamId;
   }
 
   // Thin usage hook: one logical op here; real HTTP attempts (including
@@ -26,11 +27,11 @@ export class R2Storage {
   // countAttempts is false. Never throws into the storage path.
   async send(command, kind = 'other') {
     try {
-      this.usage?.r2Logical();
-      if (this.countAttempts) this.usage?.r2Attempt(command?.constructor?.name?.replace(/Command$/, '') || 'Unknown', kind);
+      this.usage?.r2Logical(this.streamId);
+      if (this.countAttempts) this.usage?.r2Attempt(command?.constructor?.name?.replace(/Command$/, '') || 'Unknown', kind, this.streamId);
     } catch { /* monitoring must never break storage */ }
     const run = () => this.client.send(command);
-    return this.usage?.withR2Kind ? this.usage.withR2Kind(kind, run) : run();
+    return this.usage?.withR2Kind ? this.usage.withR2Kind(kind, run, this.streamId) : run();
   }
 
   // URL a player should fetch a track playlist from: the relay's

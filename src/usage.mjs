@@ -134,6 +134,7 @@ export function createUsage({
     r2: { classA: 0, classB: 0, free: 0, other: 0, logical: 0, attempts: 0, byOp: {},
       byKind: { segment: 0, playlist: 0, master: 0, delete: 0, list: 0, other: 0 } },
   };
+  const streams = new Map(); // stream id -> current-session counters
   const recent = new RingBuffer(120);   // 10 min at 5s
   const session = new RingBuffer(360);  // 6 h at 60s
   const peak = {}, sums = {}, counts = {};
@@ -150,9 +151,83 @@ export function createUsage({
 
   const guard = fn => { try { if (enabled) fn(); } catch { /* never throw into data path */ } };
   // Carries the logical R2 kind (segment/playlist/master/delete/list)
-  // across the SDK retry loop so every real attempt is attributed to
-  // exactly one kind, even under concurrent sends.
+  // and stream id across the SDK retry loop so every real attempt is
+  // attributed to exactly one kind and stream, even under concurrent
+  // sends from several HLS sessions.
   const r2KindStore = new AsyncLocalStorage();
+
+  const cleanStreamId = value => {
+    const id = String(value ?? '');
+    return /^[A-Za-z0-9_-]{1,64}$/.test(id) ? id : null;
+  };
+  const cleanStreamName = value => {
+    if (typeof value !== 'string') return null;
+    const name = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
+    return name || null;
+  };
+  const cleanStreamState = value => ['starting', 'ready', 'running', 'stopped', 'error'].includes(value)
+    ? value : 'running';
+  function newStreamRecord(id, { name = null, state = 'starting', sessions = 1 } = {}) {
+    const t = now();
+    return {
+      id,
+      name: cleanStreamName(name),
+      state: cleanStreamState(state),
+      startedAtMs: t,
+      stoppedAtMs: null,
+      lastActivityAtMs: t,
+      sessions,
+      source: { playlists: 0, segments: 0, bytes: 0, errors: 0 },
+      relay: { requests: 0, errors: 0, bytes: 0 },
+      r2: { classA: 0, classB: 0, free: 0, other: 0, logical: 0, attempts: 0,
+        byKind: { segment: 0, playlist: 0, master: 0, delete: 0, list: 0, other: 0 } },
+    };
+  }
+  function streamRecord(id) {
+    const clean = cleanStreamId(id);
+    return clean ? streams.get(clean) ?? null : null;
+  }
+  function touchStream(record) {
+    if (record) record.lastActivityAtMs = now();
+    return record;
+  }
+  function streamSnapshot(record) {
+    const endMs = record.stoppedAtMs ?? now();
+    const sourceRequests = record.source.playlists + record.source.segments;
+    const r2Requests = record.r2.attempts;
+    return {
+      id: record.id,
+      name: record.name,
+      state: record.state,
+      startedAt: new Date(record.startedAtMs).toISOString(),
+      stoppedAt: record.stoppedAtMs ? new Date(record.stoppedAtMs).toISOString() : null,
+      lastActivityAt: new Date(record.lastActivityAtMs).toISOString(),
+      uptimeSec: Math.max(0, Math.round((endMs - record.startedAtMs) / 1000)),
+      sessions: record.sessions,
+      requests: {
+        total: sourceRequests + record.relay.requests + r2Requests,
+        source: sourceRequests,
+        sourcePlaylists: record.source.playlists,
+        sourceSegments: record.source.segments,
+        relay: record.relay.requests,
+        r2: r2Requests,
+        errors: record.source.errors + record.relay.errors,
+      },
+      bytes: {
+        total: record.source.bytes + record.relay.bytes,
+        source: record.source.bytes,
+        relay: record.relay.bytes,
+      },
+      r2: {
+        classA: record.r2.classA,
+        classB: record.r2.classB,
+        free: record.r2.free,
+        other: record.r2.other,
+        retries: Math.max(0, record.r2.attempts - record.r2.logical),
+        byKind: { ...record.r2.byKind },
+      },
+    };
+  }
 
   async function readProc(pidToRead) {
     try {
@@ -298,6 +373,9 @@ export function createUsage({
       totals: c?.totals ?? { netRxBytes: null, netTxBytes: null, diskReadBytes: null, diskWriteBytes: null },
       peak: { ...peak },
       avg,
+      streams: [...streams.values()]
+        .sort((a, b) => a.startedAtMs - b.startedAtMs || a.id.localeCompare(b.id))
+        .map(streamSnapshot),
       counters: {
         relay: { ...counters.relay },
         engine: { ...counters.engine },
@@ -326,34 +404,151 @@ export function createUsage({
     counters,
     start, stop, sample, snapshot,
     // Thin one-line hooks; all no-ops when disabled, never throw.
-    relayRequest() { guard(() => { counters.relay.requests += 1; }); },
-    relayError() { guard(() => { counters.relay.errors += 1; }); },
-    relayBytes(n) { guard(() => { if (n > 0) counters.relay.bytes += n; }); },
-    engineFetch(kind, bytes = 0) {
+    streamStart(id, options = {}) {
+      guard(() => {
+        const clean = cleanStreamId(id);
+        if (!clean) return;
+        const existing = streams.get(clean);
+        // A repeated ensure for the live session must not reset its
+        // clock or counters. A stopped/errored stream that starts
+        // again is a new current session, so both restart together.
+        if (existing && !options.force && !['stopped', 'error'].includes(existing.state)) {
+          const name = cleanStreamName(options.name);
+          if (name) existing.name = name;
+          existing.state = cleanStreamState(options.state ?? existing.state);
+          existing.stoppedAtMs = null;
+          touchStream(existing);
+          return;
+        }
+        streams.set(clean, newStreamRecord(clean, {
+          ...options,
+          sessions: (existing?.sessions ?? 0) + 1,
+        }));
+      });
+    },
+    streamSeen(id, options = {}) {
+      guard(() => {
+        const clean = cleanStreamId(id);
+        if (!clean) return;
+        let record = streams.get(clean);
+        if (!record) {
+          record = newStreamRecord(clean, options);
+          streams.set(clean, record);
+          return;
+        }
+        const name = cleanStreamName(options.name);
+        if (name) record.name = name;
+        if (options.state) {
+          record.state = cleanStreamState(options.state);
+          record.stoppedAtMs = ['stopped', 'error'].includes(record.state)
+            ? (record.stoppedAtMs ?? now()) : null;
+        }
+        touchStream(record);
+      });
+    },
+    streamState(id, state, options = {}) {
+      this.streamSeen(id, { ...options, state });
+    },
+    streamStop(id, state = 'stopped') {
+      guard(() => {
+        const record = streamRecord(id);
+        if (!record) return;
+        record.state = cleanStreamState(state);
+        record.stoppedAtMs = record.stoppedAtMs ?? now();
+        touchStream(record);
+      });
+    },
+    relayRequest(streamId = null) {
+      guard(() => {
+        counters.relay.requests += 1;
+        const record = streamRecord(streamId);
+        if (record) { record.relay.requests += 1; touchStream(record); }
+      });
+    },
+    relayError(streamId = null) {
+      guard(() => {
+        counters.relay.errors += 1;
+        const record = streamRecord(streamId);
+        if (record) { record.relay.errors += 1; touchStream(record); }
+      });
+    },
+    relayBytes(n, streamId = null) {
+      guard(() => {
+        if (!(n > 0)) return;
+        counters.relay.bytes += n;
+        const record = streamRecord(streamId);
+        if (record) { record.relay.bytes += n; touchStream(record); }
+      });
+    },
+    engineFetch(kind, bytes = 0, streamId = null) {
       guard(() => {
         if (kind === 'playlist') counters.engine.playlists += 1;
         else counters.engine.segments += 1;
         if (bytes > 0) counters.engine.bytes += bytes;
+        const record = streamRecord(streamId);
+        if (record) {
+          if (kind === 'playlist') record.source.playlists += 1;
+          else record.source.segments += 1;
+          if (bytes > 0) record.source.bytes += bytes;
+          touchStream(record);
+        }
       });
     },
-    engineError() { guard(() => { counters.engine.errors += 1; }); },
-    // One logical R2 operation (before SDK retries).
-    r2Logical() { guard(() => { counters.r2.logical += 1; }); },
-    // Run fn with the logical kind attached, so SDK-retry attempts
-    // counted by middleware inherit it. No-op wrapper when disabled.
-    withR2Kind(kind, fn) {
-      if (!enabled) return fn();
-      return r2KindStore.run(kind || 'other', fn);
-    },
-    currentR2Kind() { try { return r2KindStore.getStore() ?? null; } catch { return null; } },
-    // One real HTTP attempt (after the SDK retry layer).
-    r2Attempt(op, kind = null) {
+    engineError(streamId = null) {
       guard(() => {
+        counters.engine.errors += 1;
+        const record = streamRecord(streamId);
+        if (record) { record.source.errors += 1; touchStream(record); }
+      });
+    },
+    // One logical R2 operation (before SDK retries).
+    r2Logical(streamId = null) {
+      guard(() => {
+        counters.r2.logical += 1;
+        const record = streamRecord(streamId);
+        if (record) { record.r2.logical += 1; touchStream(record); }
+      });
+    },
+    // Run fn with the logical kind and stream attached, so SDK-retry
+    // attempts counted by middleware inherit both. No-op wrapper when
+    // disabled.
+    withR2Kind(kind, fn, streamId = null) {
+      if (!enabled) return fn();
+      return r2KindStore.run({ kind: kind || 'other', streamId: cleanStreamId(streamId) }, fn);
+    },
+    currentR2Kind() {
+      try {
+        const context = r2KindStore.getStore();
+        return typeof context === 'string' ? context : context?.kind ?? null;
+      } catch { return null; }
+    },
+    currentR2Context() {
+      try {
+        const context = r2KindStore.getStore();
+        if (!context) return null;
+        return typeof context === 'string'
+          ? { kind: context, streamId: null }
+          : { kind: context.kind || 'other', streamId: cleanStreamId(context.streamId) };
+      } catch { return null; }
+    },
+    // One real HTTP attempt (after the SDK retry layer).
+    r2Attempt(op, kind = null, streamId = null) {
+      guard(() => {
+        const context = kind && typeof kind === 'object' ? kind : null;
+        const logicalKind = context?.kind ?? kind;
+        const owner = streamId ?? context?.streamId ?? null;
         counters.r2.attempts += 1;
         counters.r2[classifyR2(op)] += 1;
         counters.r2.byOp[op] = (counters.r2.byOp[op] || 0) + 1;
-        const k = kind && kind in counters.r2.byKind ? kind : 'other';
+        const k = logicalKind && logicalKind in counters.r2.byKind ? logicalKind : 'other';
         counters.r2.byKind[k] += 1;
+        const record = streamRecord(owner);
+        if (record) {
+          record.r2.attempts += 1;
+          record.r2[classifyR2(op)] += 1;
+          record.r2.byKind[k] += 1;
+          touchStream(record);
+        }
       });
     },
     // Buffer sizes, for the overhead report/tests.

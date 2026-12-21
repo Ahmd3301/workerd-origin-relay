@@ -169,3 +169,77 @@ test('hls engine: session limit and invalid id', async () => {
     assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: mk('../evil') })).status, 400);
   });
 });
+
+test('hls usage: stream start/name/requests survive ensure, reset on replace, stop freezes', async () => {
+  const { createUsage } = await import('../src/usage.mjs');
+  let t = Date.parse('2026-12-21T11:12:00Z');
+  const usage = createUsage({ now: () => t, env: { GITHUB_RUN_ID: '123' } });
+  const starts = [];
+  const startHls = async ({ id, name }) => {
+    const session = {
+      masterUrl: `https://cdn.example.test/hls/${id}/${starts.length}/master.m3u8`,
+      ready: true,
+      done: new Promise(() => {}),
+      stopped: false,
+      stop() { this.stopped = true; },
+    };
+    starts.push({ id, name, session });
+    usage.engineFetch('playlist', 10, id);
+    return session;
+  };
+  await withServer({
+    hlsConfigured: true,
+    startHls,
+    usage,
+    now: () => t,
+    fetchImpl: async () => new Response('relay-bytes', { status: 200 }),
+  }, async (base) => {
+    const headers = { 'content-type': 'application/json', 'x-relay-key': KEY };
+    const body = JSON.stringify({
+      id: 'zzzzz', name: 'Zzzzz', u: 'https://source.example.test/master.m3u8', o: '',
+    });
+    const first = await (await fetch(`${base}/hls`, { method: 'POST', headers, body })).json();
+    assert.equal(first.name, 'Zzzzz');
+    assert.equal(first.startedAt, '2026-12-21T11:12:00.000Z');
+
+    t += 60_000;
+    // Bot ensure repeats the same session: no restart, no counter reset.
+    const again = await fetch(`${base}/hls`, { method: 'POST', headers, body });
+    assert.equal(again.status, 200);
+    assert.equal(starts.length, 1);
+
+    // A generic relay fetch carrying sid is attributed to this stream.
+    const relay = await fetch(
+      `${base}/?u=${encodeURIComponent('https://source.example.test/x.ts')}&sid=zzzzz`,
+      { headers: { 'x-relay-key': KEY } });
+    assert.equal(relay.status, 200);
+    await relay.text();
+
+    let snap = await (await fetch(`${base}/usage`, { headers: { 'x-relay-key': KEY } })).json();
+    assert.equal(snap.streams.length, 1);
+    assert.equal(snap.streams[0].state, 'ready');
+    assert.equal(snap.streams[0].uptimeSec, 60);
+    assert.equal(snap.streams[0].requests.sourcePlaylists, 1);
+    assert.equal(snap.streams[0].requests.relay, 1);
+    assert.equal(snap.streams[0].requests.total, 2);
+
+    // Replacing the source is a new current session: clock/counters reset.
+    t += 30_000;
+    const moved = JSON.stringify({
+      id: 'zzzzz', name: 'Zzzzz 2', u: 'https://source.example.test/other.m3u8', o: '',
+    });
+    assert.equal((await fetch(`${base}/hls`, { method: 'POST', headers, body: moved })).status, 202);
+    snap = await (await fetch(`${base}/usage`, { headers: { 'x-relay-key': KEY } })).json();
+    assert.equal(snap.streams[0].name, 'Zzzzz 2');
+    assert.equal(snap.streams[0].sessions, 2);
+    assert.equal(snap.streams[0].uptimeSec, 0);
+    assert.equal(snap.streams[0].requests.total, 1); // only new session playlist
+
+    t += 10_000;
+    assert.equal((await fetch(`${base}/hls?id=zzzzz`, { method: 'DELETE', headers })).status, 200);
+    t += 60_000;
+    snap = await (await fetch(`${base}/usage`, { headers: { 'x-relay-key': KEY } })).json();
+    assert.equal(snap.streams[0].state, 'stopped');
+    assert.equal(snap.streams[0].uptimeSec, 10);
+  });
+});

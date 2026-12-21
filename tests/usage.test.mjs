@@ -150,3 +150,100 @@ test('usage: one failed + one successful R2 attempt counts 2 Class A', async () 
     await new Promise(resolve => srv.close(resolve));
   }
 });
+
+test('usage: per-stream clock, request counters, R2 attribution and restart', async () => {
+  let t = Date.parse('2026-12-21T11:00:00Z');
+  const usage = createUsage({ now: () => t, env: { GITHUB_RUN_ID: '99' } });
+  usage.streamStart('z stream', { name: 'ignored' }); // invalid id: no record
+  usage.streamStart('zzzzz', { name: 'Zzzzz', state: 'starting', force: true });
+  usage.streamStart('vvvv', { name: 'Vvvv', state: 'ready', force: true });
+
+  t += 65_000;
+  usage.engineFetch('playlist', 100, 'zzzzz');
+  usage.engineFetch('segment', 1000, 'zzzzz');
+  usage.engineFetch('segment', 2000, 'vvvv');
+  usage.engineError('vvvv');
+  usage.relayRequest('zzzzz');
+  usage.relayBytes(50, 'zzzzz');
+  usage.r2Logical('zzzzz');
+  await usage.withR2Kind('segment', async () => {
+    usage.r2Attempt('PutObject', usage.currentR2Context());
+    usage.r2Attempt('PutObject', usage.currentR2Context()); // SDK retry
+  }, 'zzzzz');
+  usage.r2Logical('vvvv');
+  usage.r2Attempt('PutObject', 'playlist', 'vvvv');
+  usage.r2Logical('vvvv');
+  usage.r2Attempt('DeleteObjects', 'delete', 'vvvv');
+
+  let snap = usage.snapshot();
+  assert.equal(snap.streams.length, 2);
+  const z = snap.streams.find(x => x.id === 'zzzzz');
+  const v = snap.streams.find(x => x.id === 'vvvv');
+  assert.equal(z.name, 'Zzzzz');
+  assert.equal(z.startedAt, '2026-12-21T11:00:00.000Z');
+  assert.equal(z.uptimeSec, 65);
+  assert.deepEqual(z.requests, {
+    total: 5, source: 2, sourcePlaylists: 1, sourceSegments: 1,
+    relay: 1, r2: 2, errors: 0,
+  });
+  assert.equal(z.bytes.total, 1150);
+  assert.equal(z.r2.classA, 2);
+  assert.equal(z.r2.retries, 1);
+  assert.equal(z.r2.byKind.segment, 2);
+  assert.equal(v.requests.total, 3);
+  assert.equal(v.requests.errors, 1);
+  assert.equal(v.r2.classA, 1);
+  assert.equal(v.r2.free, 1);
+  assert.equal(snap.counters.engine.segments, 2);
+  assert.equal(snap.counters.r2.classA, 3);
+
+  // A repeated ensure updates name/state only; it must not reset the
+  // stream clock or counters.
+  t += 5_000;
+  usage.streamStart('zzzzz', { name: 'Zzzzz renamed', state: 'ready' });
+  snap = usage.snapshot();
+  assert.equal(snap.streams.find(x => x.id === 'zzzzz').uptimeSec, 70);
+  assert.equal(snap.streams.find(x => x.id === 'zzzzz').requests.total, 5);
+  assert.equal(snap.streams.find(x => x.id === 'zzzzz').name, 'Zzzzz renamed');
+
+  // Stop freezes uptime. A later forced start is a new current
+  // session: clock and counters restart, session count increments.
+  usage.streamStop('zzzzz');
+  t += 30_000;
+  snap = usage.snapshot();
+  assert.equal(snap.streams.find(x => x.id === 'zzzzz').state, 'stopped');
+  assert.equal(snap.streams.find(x => x.id === 'zzzzz').uptimeSec, 70);
+  usage.streamStart('zzzzz', { name: 'Zzzzz', force: true });
+  snap = usage.snapshot();
+  const restarted = snap.streams.find(x => x.id === 'zzzzz');
+  assert.equal(restarted.sessions, 2);
+  assert.equal(restarted.uptimeSec, 0);
+  assert.equal(restarted.requests.total, 0);
+});
+
+test('usage: R2 session attributes source and storage requests to its stream', async () => {
+  const usage = createUsage({});
+  usage.streamStart('abc', { name: 'ABC', force: true });
+  const sent = [];
+  const client = {
+    async send(command) { sent.push(command.constructor.name); return {}; },
+  };
+  const runtime = createR2Session({
+    accountId: 'acct', bucket: 'b', publicBase: 'https://cdn.example.test/',
+    client, usage, streamId: 'abc',
+    fetchImpl: async () => new Response('segment-bytes', {
+      status: 200,
+      headers: { 'content-length': '13', 'content-type': 'video/mp2t' },
+    }),
+  });
+  await runtime.session.storage.copy('https://source.example.test/s.ts', 'hls-test/x/s.ts');
+  await runtime.session.storage.publish('hls-test/x/track-0.m3u8', '#EXTM3U\n');
+  const stream = usage.snapshot().streams[0];
+  assert.deepEqual(sent, ['PutObjectCommand', 'PutObjectCommand']);
+  assert.equal(stream.requests.sourceSegments, 1);
+  assert.equal(stream.requests.r2, 2);
+  assert.equal(stream.requests.total, 3);
+  assert.equal(stream.r2.classA, 2);
+  assert.equal(stream.r2.byKind.segment, 1);
+  assert.equal(stream.r2.byKind.playlist, 1);
+});
