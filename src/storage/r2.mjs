@@ -69,6 +69,11 @@ export class R2Storage {
     // throws into the copy path; non-TS media simply has none.
     let inspect = null;
     try { inspect = Buffer.isBuffer(body) ? inspectSegment(body) : null; } catch { inspect = null; }
+    // Retain a bounded audio-only sample so the session can run the
+    // perceptual duplicate check before the sole master is written.
+    if (inspect?.audioFingerprint && !inspect.videoFrames &&
+        Buffer.isBuffer(body) && body.length <= 512 * 1024)
+      inspect.audioSample = body;
     return { uri: this.publicUrl(key), bytes: length, inspect };
   }
 
