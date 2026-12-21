@@ -117,6 +117,21 @@ jobs:
           [ -n "$TUNNEL_URL" ] || { echo "Quick Tunnel did not return a URL"; exit 1; }
           echo "::add-mask::$TUNNEL_URL"
 
+          # The URL is printed before the tunnel connection is
+          # registered at the edge; notifying the bot at that point
+          # makes its first probes fail with HTTP 530. Wait until
+          # cloudflared reports a registered connection.
+          REGISTERED="false"
+          for _ in $(seq 1 45); do
+            if grep -q "Registered tunnel connection" cloudflared.log; then
+              REGISTERED="true"
+              break
+            fi
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared stopped before registering"; exit 1; }
+            sleep 2
+          done
+          [ "$REGISTERED" = "true" ] || { echo "Quick Tunnel connection did not register"; exit 1; }
+
           CALLBACK_READY="true"
           RELAY_URL="$TUNNEL_URL" RELAY_STATUS=ready node scripts/callback.mjs
           echo "Workerd relay is ready; the bot has been notified."
