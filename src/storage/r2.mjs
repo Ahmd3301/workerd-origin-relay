@@ -2,24 +2,43 @@ import { PutObjectCommand, DeleteObjectCommand, ListObjectsV2Command, DeleteObje
 
 // The caller supplies the object-store client and the source reader.
 export class R2Storage {
-  constructor({ client, bucket, publicBase, readSource, usage, countAttempts = true }) {
+  constructor({ client, bucket, publicBase, readSource, usage, countAttempts = true,
+    playlistStore = null, playlistBase = null }) {
     this.client = client;
     this.bucket = bucket;
     this.publicBase = new URL(publicBase.endsWith('/') ? publicBase : publicBase + '/');
     this.readSource = readSource;
     this.usage = usage;
     this.countAttempts = countAttempts;
+    // Optional in-memory playlist serving: when a store is supplied,
+    // track playlists are kept in memory (served by the relay) instead
+    // of a PutObject per segment per track. Playlist Puts were ~half
+    // of all Class A operations (310 of 681 in 5 minutes in the field
+    // report); segments stay in R2 and the master is still Put every
+    // republish interval as the session heartbeat/health proof.
+    this.playlistStore = playlistStore;
+    this.playlistBase = playlistBase ? String(playlistBase).replace(/\/+$/, '') : null;
   }
 
   // Thin usage hook: one logical op here; real HTTP attempts (including
   // SDK retries) are counted by middleware after the retry layer when
   // countAttempts is false. Never throws into the storage path.
-  async send(command) {
+  async send(command, kind = 'other') {
     try {
       this.usage?.r2Logical();
-      if (this.countAttempts) this.usage?.r2Attempt(command?.constructor?.name?.replace(/Command$/, '') || 'Unknown');
+      if (this.countAttempts) this.usage?.r2Attempt(command?.constructor?.name?.replace(/Command$/, '') || 'Unknown', kind);
     } catch { /* monitoring must never break storage */ }
-    return this.client.send(command);
+    const run = () => this.client.send(command);
+    return this.usage?.withR2Kind ? this.usage.withR2Kind(kind, run) : run();
+  }
+
+  // URL a player should fetch a track playlist from: the relay's
+  // in-memory endpoint when memory serving is on, else the R2 object.
+  playlistUrl(key) {
+    if (this.playlistStore && this.playlistBase && !key.endsWith('/master.m3u8')) {
+      return `${this.playlistBase}/hls-playlist/${key.split('/').map(encodeURIComponent).join('/')}`;
+    }
+    return this.publicUrl(key);
   }
 
   publicUrl(key) {
@@ -38,7 +57,7 @@ export class R2Storage {
       // masked deletions unpredictably (EXPIRED/404 in the field
       // report); 600s covers the object's whole life plus margin.
       CacheControl: 'public, max-age=600',
-    }));
+    }), 'segment');
     // Byte count lets the engine measure real segment bitrates and
     // correct the master's BANDWIDTH/CODECS instead of copying the
     // origin's understated declarations.
@@ -47,6 +66,11 @@ export class R2Storage {
 
   async publish(key, text) {
     const master = key.endsWith('/master.m3u8');
+    if (!master && this.playlistStore) {
+      // Memory serving: no R2 operation at all for track playlists.
+      this.playlistStore.set(key, { text, at: Date.now() });
+      return;
+    }
     await this.send(new PutObjectCommand({
       Bucket: this.bucket, Key: key, Body: text,
       ContentType: 'application/vnd.apple.mpegurl',
@@ -65,11 +89,11 @@ export class R2Storage {
       // still absorbs viewer-start bursts while letting a corrected
       // BANDWIDTH reach new joiners quickly.
       CacheControl: master ? 'public, max-age=10' : 'no-store',
-    }));
+    }), master ? 'master' : 'playlist');
   }
 
   async remove(key) {
-    await this.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+    await this.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }), 'delete');
   }
 
   // Batched retention delete: one DeleteObjects request (one R2
@@ -82,7 +106,7 @@ export class R2Storage {
       const result = await this.send(new DeleteObjectsCommand({
         Bucket: this.bucket,
         Delete: { Objects: batch.map(Key => ({ Key })), Quiet: true },
-      }));
+      }), 'delete');
       if (result?.Errors?.length) {
         throw new Error(`Batch delete failed for ${result.Errors.length} object(s)`);
       }
@@ -113,7 +137,7 @@ export class R2Storage {
     for (let page = 0; page < 100; page++) {
       const listed = await this.send(new ListObjectsV2Command({
         Bucket: this.bucket, Prefix: prefix, ContinuationToken: token,
-      }));
+      }), 'list');
       const keys = (listed?.Contents ?? [])
         .map(object => object.Key)
         .filter(key => typeof key === 'string' && key.startsWith(prefix));
@@ -121,7 +145,7 @@ export class R2Storage {
         const result = await this.send(new DeleteObjectsCommand({
           Bucket: this.bucket,
           Delete: { Objects: keys.map(Key => ({ Key })), Quiet: true },
-        }));
+        }), 'delete');
         const errors = result?.Errors ?? [];
         deleted += keys.length - errors.length;
         if (errors.length) {

@@ -112,7 +112,7 @@ async function readJsonBody(req) {
 // Default HLS starter: the R2 session from src/runtime, fetching the
 // source with the same Origin/Referer/User-Agent the relay would use,
 // so Origin-protected playlists and segments work through the engine.
-export async function startR2HlsSession({ source, origin, userAgent, referer, capacity, usage, env = process.env }) {
+export async function startR2HlsSession({ source, origin, userAgent, referer, capacity, usage, playlistStore = null, playlistBase = null, env = process.env }) {
   const { createR2Session } = await import('../src/runtime/r2-session.mjs');
   const controller = new AbortController();
   const runtime = createR2Session({
@@ -123,6 +123,8 @@ export async function startR2HlsSession({ source, origin, userAgent, referer, ca
     signal: controller.signal,
     headers: upstreamHeaders({ origin, userAgent, referer }),
     usage,
+    playlistStore,
+    playlistBase,
   });
   const done = runtime.run(source, {
     onError({ failures }) { console.error('HLS track update failed; attempt', failures); },
@@ -147,6 +149,11 @@ export async function startR2HlsSession({ source, origin, userAgent, referer, ca
         controller.abort();
         await done.catch(() => {});
         const result = await runtime.close();
+        if (playlistStore && runtime.baseKey) {
+          for (const key of [...playlistStore.keys()]) {
+            if (key.startsWith(runtime.baseKey + '/')) playlistStore.delete(key);
+          }
+        }
         if (result.failed || result.timedOut) {
           console.error('HLS R2 cleanup incomplete:', JSON.stringify(result));
         }
@@ -175,6 +182,7 @@ export function createRelayServer({
   startHls = startR2HlsSession,
   fetchImpl = fetch,
   usage = createUsageFromEnv(),
+  playlistStore = new Map(),
 } = {}) {
   const upHosts = upstreamHosts instanceof Set ? upstreamHosts : hostList(upstreamHosts);
   const orgHosts = originHosts instanceof Set ? originHosts : hostList(originHosts);
@@ -264,6 +272,17 @@ export function createRelayServer({
       // behind and the two sessions never overlap.
       await stopEntry(existing);
     }
+    // Optional in-memory playlist serving: the bot passes this
+    // relay's public (tunnel) origin as playlistBase; track playlists
+    // are then served from memory by GET /hls-playlist/... and never
+    // Put to R2. Absent/invalid -> previous R2 playlist publishing.
+    let playlistBase = null;
+    if (typeof body.playlistBase === 'string') {
+      try {
+        const u = new URL(body.playlistBase);
+        if (u.protocol === 'https:' && !u.username && !u.password) playlistBase = u.origin;
+      } catch { playlistBase = null; }
+    }
     try {
       const session = await startHls({
         id,
@@ -273,6 +292,8 @@ export function createRelayServer({
         referer: cleanHeaderValue(body.rf),
         capacity,
         usage,
+        playlistStore: playlistBase ? playlistStore : null,
+        playlistBase,
       });
       const entry = { source: target.href, session, state: 'starting', error: null };
       hlsSessions.set(id, entry);
@@ -290,6 +311,21 @@ export function createRelayServer({
     const url = new URL(req.url, 'http://127.0.0.1');
     try {
       if (url.pathname === '/health' && req.method === 'GET') return sendText(res, 200, 'ok');
+      // Read-only in-memory track playlists. The unguessable session
+      // uuid in the path is the capability; no source URL, key, or
+      // other route is exposed here. 2s cache matches the domain
+      // playlist TTL players already tolerate.
+      if (url.pathname.startsWith('/hls-playlist/') && (req.method === 'GET' || req.method === 'HEAD')) {
+        const key = decodeURIComponent(url.pathname.slice('/hls-playlist/'.length));
+        const entry = /^hls-test\/[0-9a-f-]{36}\/track-\d+\.m3u8$/.test(key)
+          ? playlistStore.get(key) : null;
+        if (!entry) return sendText(res, 404, 'not found');
+        res.writeHead(200, { ...CORS_HEADERS,
+          'content-type': 'application/vnd.apple.mpegurl',
+          'cache-control': 'public, max-age=2',
+          'content-length': Buffer.byteLength(entry.text) });
+        return res.end(req.method === 'HEAD' ? undefined : entry.text);
+      }
       if (req.method === 'OPTIONS') { res.writeHead(204, CORS_HEADERS); return res.end(); }
       const authed = keyMatches(relayKey, req.headers['x-relay-key']);
       if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {

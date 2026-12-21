@@ -1106,7 +1106,11 @@ export class PlaylistSession {
           .some(t => (t.publisher?.publishedEndSequence ?? -Infinity) <
             this.publishedEndSequence - 1)) return;
     const now = this.now();
-    const resolve = sourceUrl => this.storage.publicUrl(this.tracks.get(sourceUrl).key);
+    const resolve = sourceUrl => {
+      const key = this.tracks.get(sourceUrl).key;
+      return this.storage.playlistUrl ? this.storage.playlistUrl(key)
+        : this.storage.publicUrl(key);
+    };
     const master = renderMaster(this.buildMaster(), resolve, resolve);
     const changed = master !== this.masterSignature;
     const lastAttempt = Math.max(this.masterPublishedAt ?? -Infinity,
