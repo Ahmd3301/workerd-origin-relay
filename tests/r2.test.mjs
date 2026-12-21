@@ -10,15 +10,15 @@ test('object storage writes media and playlists with distinct cache metadata', a
     async readSource() { return { body: Buffer.from('abc'), length: 3, contentType: 'video/mp2t' }; },
   });
   assert.deepEqual(await storage.copy('https://source.test/a.ts', 'session/a.ts'),
-    { uri: 'https://cdn.test/session/a.ts', bytes: 3 });
+    { uri: 'https://cdn.test/session/a.ts', bytes: 3, inspect: null });
   await storage.publish('session/track.m3u8', '#EXTM3U');
   await storage.publish('session/master.m3u8', '#EXTM3U');
   await storage.remove('session/a.ts');
   assert.equal(calls[0].input.ContentLength, 3);
   assert.equal(calls[0].input.CacheControl, 'public, max-age=600');
-  // A media playlist is rewritten as the live window advances; any shared
-  // cache storing it freezes MEDIA-SEQUENCE for the player.
-  assert.equal(calls[1].input.CacheControl, 'no-store');
+  // A media playlist carries the settled 2s domain TTL, matching the
+  // edge rule instead of contradicting it with no-store.
+  assert.equal(calls[1].input.CacheControl, 'public, max-age=2');
   // The master is written once per session and immutable: 3h TTL.
   assert.equal(calls[2].input.CacheControl, 'public, max-age=10800');
   assert.equal(calls[3].input.Key, 'session/a.ts');

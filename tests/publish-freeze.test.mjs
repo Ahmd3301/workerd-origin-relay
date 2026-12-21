@@ -58,7 +58,7 @@ test('scheduler: partial or no-advance change retries fast, full advance boundar
   assert.equal(nextPollDelayMs({ changed: true, segmentMs: 3840, advanced: true, partial: true }), 500);
   assert.equal(nextPollDelayMs({ changed: true, segmentMs: 3840, advanced: false }), 350);
   assert.equal(nextPollDelayMs({ changed: false, segmentMs: 3840, unchangedStreak: 1 }), 350);
-  assert.equal(nextPollDelayMs({ changed: false, segmentMs: 3840, unchangedStreak: 9 }), 700);
+  assert.equal(nextPollDelayMs({ changed: false, segmentMs: 3840, unchangedStreak: 9 }), 960); // quarter-period cap
 });
 
 test('session publish info: stale audio is partial, catch-up is full, START decay is no-advance', async () => {

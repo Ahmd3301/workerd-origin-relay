@@ -155,6 +155,12 @@ export class TrackPublisher {
     // by the session to correct the master's BANDWIDTH/CODECS. One
     // sample per distinct segment URI, rolling (see above).
     this.bitrateSamples = new Map();
+    // Media inspection samples (see inspect.mjs): audio fingerprint
+    // per published sequence and video frame counts, used by the
+    // session to drop duplicate audio renditions and declare the
+    // real FRAME-RATE in the sole master.
+    this.audioFingerprints = new Map();
+    this.frameRateSamples = [];
     this.copying = new Map();
     this.mapCopying = new Map();
   }
@@ -163,6 +169,29 @@ export class TrackPublisher {
 
   get peakBitrate() {
     return peakBitrateEstimate([...this.bitrateSamples.values()]);
+  }
+
+  get frameRate() {
+    if (!this.frameRateSamples.length) return null;
+    const sorted = [...this.frameRateSamples].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  }
+
+  recordInspectSamples(selected, copiedAll) {
+    selected.forEach((source, i) => {
+      const inspect = copiedAll[i]?.inspect;
+      if (!inspect) return;
+      if (inspect.audioFingerprint && Number.isSafeInteger(source.sequence)) {
+        this.audioFingerprints.set(source.sequence, inspect.audioFingerprint);
+        while (this.audioFingerprints.size > 64) {
+          this.audioFingerprints.delete(this.audioFingerprints.keys().next().value);
+        }
+      }
+      if (inspect.videoFrames > 0 && source.duration > 0 &&
+          this.frameRateSamples.length < 64) {
+        this.frameRateSamples.push(inspect.videoFrames / source.duration);
+      }
+    });
   }
 
   get averageBitrate() {
@@ -236,7 +265,8 @@ export class TrackPublisher {
       ]);
       const uri = copyResultUri(result);
       const bytes = typeof result === 'string' ? null : (result.bytes ?? null);
-      const copied = { uri, map, objectKey: key, bytes };
+      const inspect = typeof result === 'string' ? null : (result.inspect ?? null);
+      const copied = { uri, map, objectKey: key, bytes, inspect };
       this.copied.set(source.uri, copied);
       return copied;
     }, { priority, key: `${this.playlistKey}|${source.uri}` })
@@ -287,6 +317,7 @@ export class TrackPublisher {
     const selectedKeys = new Set(next.segments.map(s => s.objectKey));
     const removed = this.window.segments.filter(s => !selectedKeys.has(s.objectKey));
     this.recordBitrateSamples(selected, copiedAll);
+    this.recordInspectSamples(selected, copiedAll);
     const body = renderMedia(next, { targetDuration: targetDuration ?? media.targetDuration, start });
     const changed = body !== this.lastBody;
     return { media, selected, next, removed, body, generation: 0, changed,
@@ -349,6 +380,7 @@ export class TrackPublisher {
     const copiedIncoming = await Promise.all(
       incoming.map(source => this.copySegment(source)));
     this.recordBitrateSamples(incoming, copiedIncoming);
+    this.recordInspectSamples(incoming, copiedIncoming);
     for (const source of incoming) {
       const { uri, map, objectKey: key } = this.copied.get(source.uri);
       removed.push(...next.append({ ...source, sequence: undefined, uri, map, objectKey: key, sourceUri: source.uri,
