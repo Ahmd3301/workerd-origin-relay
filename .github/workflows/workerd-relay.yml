@@ -80,6 +80,14 @@ jobs:
           BOT_CALLBACK_URL: ${{ vars.BOT_CALLBACK_URL }}
           BOT_CALLBACK_SECRET: ${{ secrets.BOT_CALLBACK_SECRET }}
           RUNTIME_SECONDS: '17820'
+          # Quick Tunnel hostnames sometimes never become routable
+          # (HTTP 530 forever) even though cloudflared registered.
+          # Recreate the tunnel inside this same run instead of
+          # killing the whole Action: bounded attempts, each with a
+          # bounded reachability window. Repository variables can
+          # tune both without a code change.
+          TUNNEL_ATTEMPTS: ${{ vars.TUNNEL_ATTEMPTS || '5' }}
+          TUNNEL_REACHABLE_SECONDS: ${{ vars.TUNNEL_REACHABLE_SECONDS || '45' }}
           # Optional HLS engine (src/): when these secrets are set the
           # relay process also serves POST /hls and publishes to R2.
           # Without them the relay runs exactly as before.
@@ -99,15 +107,36 @@ jobs:
           WORKER_PID=""
           TUNNEL_PID=""
           CALLBACK_READY="false"
-          cleanup() {
-            trap - EXIT
-            if [ "$CALLBACK_READY" = "true" ]; then
+          CALLBACK_STOPPED_SENT="false"
+          notify_stopped() {
+            if [ "$CALLBACK_STOPPED_SENT" != "true" ]; then
+              CALLBACK_STOPPED_SENT="true"
               RELAY_STATUS=stopped node scripts/callback.mjs || true
             fi
-            if [ -n "$TUNNEL_PID" ]; then kill -INT "$TUNNEL_PID" 2>/dev/null || true; fi
-            if [ -n "$WORKER_PID" ]; then kill -TERM "$WORKER_PID" 2>/dev/null || true; fi
-            if [ -n "$TUNNEL_PID" ]; then wait "$TUNNEL_PID" 2>/dev/null || true; fi
-            if [ -n "$WORKER_PID" ]; then wait "$WORKER_PID" 2>/dev/null || true; fi
+          }
+          stop_pid() {
+            # INT first for a clean cloudflared shutdown, then escalate
+            # so cleanup/recreation can never hang on a stuck process.
+            local pid="$1"
+            [ -n "$pid" ] || return 0
+            kill -INT "$pid" 2>/dev/null || true
+            for _ in $(seq 1 5); do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill -TERM "$pid" 2>/dev/null || true
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          }
+          cleanup() {
+            trap - EXIT
+            # Always clear the bot's "starting" state, even when the
+            # tunnel never became ready: a stale starting state is
+            # what made dead runs look alive. The bot ignores stale
+            # callbacks from superseded runs by run id.
+            notify_stopped
+            stop_pid "$TUNNEL_PID"
+            stop_pid "$WORKER_PID"
           }
           trap cleanup EXIT
           trap 'exit 130' INT TERM
@@ -121,49 +150,100 @@ jobs:
           done
           curl -fsS http://127.0.0.1:8080/health >/dev/null || { echo "relay health check failed"; exit 1; }
 
-          "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8080 > cloudflared.log 2>&1 &
-          TUNNEL_PID=$!
+          # Validate the retry budget: attempts x per-attempt window
+          # stays bounded so a dead Quick Tunnel service cannot eat
+          # the whole runtime before failing clearly.
+          case "$TUNNEL_ATTEMPTS" in *[!0-9]*|"") echo "Invalid TUNNEL_ATTEMPTS"; exit 1;; esac
+          case "$TUNNEL_REACHABLE_SECONDS" in *[!0-9]*|"") echo "Invalid TUNNEL_REACHABLE_SECONDS"; exit 1;; esac
+          [ "$TUNNEL_ATTEMPTS" -ge 1 ] && [ "$TUNNEL_ATTEMPTS" -le 10 ] || { echo "TUNNEL_ATTEMPTS out of range 1..10"; exit 1; }
+          [ "$TUNNEL_REACHABLE_SECONDS" -ge 15 ] && [ "$TUNNEL_REACHABLE_SECONDS" -le 120 ] || { echo "TUNNEL_REACHABLE_SECONDS out of range 15..120"; exit 1; }
+          POLL_SECONDS=2
+          URL_PROBES=$(( 60 / POLL_SECONDS ))
+          REGISTER_PROBES=$(( 60 / POLL_SECONDS ))
+          REACHABLE_PROBES=$(( (TUNNEL_REACHABLE_SECONDS + POLL_SECONDS - 1) / POLL_SECONDS ))
+
+          stop_tunnel() {
+            stop_pid "$TUNNEL_PID"
+            TUNNEL_PID=""
+          }
+
           TUNNEL_URL=""
-          for _ in $(seq 1 90); do
-            TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -1 || true)"
-            [ -n "$TUNNEL_URL" ] && break
-            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared stopped during startup"; exit 1; }
-            sleep 2
-          done
-          [ -n "$TUNNEL_URL" ] || { echo "Quick Tunnel did not return a URL"; exit 1; }
-          echo "::add-mask::$TUNNEL_URL"
+          ATTEMPT=1
+          while [ "$ATTEMPT" -le "$TUNNEL_ATTEMPTS" ]; do
+            echo "Quick Tunnel attempt $ATTEMPT of $TUNNEL_ATTEMPTS"
+            TUNNEL_LOG="cloudflared.$ATTEMPT.log"
+            "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8080 > "$TUNNEL_LOG" 2>&1 &
+            TUNNEL_PID=$!
+            TUNNEL_URL=""
+            for _ in $(seq 1 "$URL_PROBES"); do
+              TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$TUNNEL_LOG" | head -1 || true)"
+              [ -n "$TUNNEL_URL" ] && break
+              kill -0 "$TUNNEL_PID" 2>/dev/null || break
+              sleep "$POLL_SECONDS"
+            done
+            if [ -z "$TUNNEL_URL" ]; then
+              echo "attempt $ATTEMPT: no tunnel URL"
+              stop_tunnel
+              ATTEMPT=$((ATTEMPT + 1))
+              continue
+            fi
+            echo "::add-mask::$TUNNEL_URL"
 
-          # The URL is printed before the tunnel connection is
-          # registered at the edge; notifying the bot at that point
-          # makes its first probes fail with HTTP 530. Wait until
-          # cloudflared reports a registered connection.
-          REGISTERED="false"
-          for _ in $(seq 1 45); do
-            if grep -q "Registered tunnel connection" cloudflared.log; then
-              REGISTERED="true"
+            # The URL is printed before the tunnel connection is
+            # registered at the edge; wait for registration first.
+            REGISTERED="false"
+            for _ in $(seq 1 "$REGISTER_PROBES"); do
+              if grep -q "Registered tunnel connection" "$TUNNEL_LOG"; then
+                REGISTERED="true"
+                break
+              fi
+              kill -0 "$TUNNEL_PID" 2>/dev/null || break
+              sleep "$POLL_SECONDS"
+            done
+            if [ "$REGISTERED" != "true" ]; then
+              echo "attempt $ATTEMPT: tunnel connection did not register"
+              stop_tunnel
+              ATTEMPT=$((ATTEMPT + 1))
+              continue
+            fi
+
+            # Registration at one edge location does not mean the
+            # hostname is routable everywhere: the bot can still get
+            # HTTP 530 forever for some hostnames. Prove reachability
+            # through the public URL itself; if this hostname never
+            # answers, throw it away and recreate the tunnel here,
+            # inside the same run, instead of ending the Action.
+            REACHABLE="false"
+            for _ in $(seq 1 "$REACHABLE_PROBES"); do
+              CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$TUNNEL_URL/health" 2>/dev/null || echo 000)"
+              if [ "$CODE" = "200" ]; then
+                REACHABLE="true"
+                break
+              fi
+              kill -0 "$TUNNEL_PID" 2>/dev/null || break
+              kill -0 "$WORKER_PID" 2>/dev/null || { echo "relay exited during tunnel startup"; exit 1; }
+              sleep "$POLL_SECONDS"
+            done
+            if [ "$REACHABLE" = "true" ]; then
+              echo "Quick Tunnel reachable on attempt $ATTEMPT"
               break
             fi
-            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared stopped before registering"; exit 1; }
-            sleep 2
-          done
-          [ "$REGISTERED" = "true" ] || { echo "Quick Tunnel connection did not register"; exit 1; }
-
-          # Registration at one edge location does not mean the tunnel
-          # hostname is routable everywhere yet: the bot can still get
-          # HTTP 530 (error 1033) for a while after "Registered tunnel
-          # connection". Prove reachability through the public tunnel
-          # URL itself before telling the bot the relay is ready.
-          REACHABLE="false"
-          for _ in $(seq 1 45); do
-            CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$TUNNEL_URL/health" 2>/dev/null || echo 000)"
-            if [ "$CODE" = "200" ]; then
-              REACHABLE="true"
-              break
+            echo "attempt $ATTEMPT: hostname never became reachable; recreating tunnel"
+            stop_tunnel
+            TUNNEL_URL=""
+            if [ "$ATTEMPT" -lt "$TUNNEL_ATTEMPTS" ]; then
+              BACKOFF=$(( ATTEMPT * 3 ))
+              [ "$BACKOFF" -gt 15 ] && BACKOFF=15
+              sleep "$BACKOFF"
             fi
-            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared stopped before becoming reachable"; exit 1; }
-            sleep 2
+            ATTEMPT=$((ATTEMPT + 1))
           done
-          [ "$REACHABLE" = "true" ] || { echo "Quick Tunnel hostname never became reachable"; exit 1; }
+
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Quick Tunnel never became reachable after $TUNNEL_ATTEMPTS attempts"
+            notify_stopped
+            exit 1
+          fi
 
           CALLBACK_READY="true"
           RELAY_URL="$TUNNEL_URL" RELAY_STATUS=ready node scripts/callback.mjs
