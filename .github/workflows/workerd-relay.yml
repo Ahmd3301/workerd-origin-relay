@@ -132,6 +132,23 @@ jobs:
           done
           [ "$REGISTERED" = "true" ] || { echo "Quick Tunnel connection did not register"; exit 1; }
 
+          # Registration at one edge location does not mean the tunnel
+          # hostname is routable everywhere yet: the bot can still get
+          # HTTP 530 (error 1033) for a while after "Registered tunnel
+          # connection". Prove reachability through the public tunnel
+          # URL itself before telling the bot the relay is ready.
+          REACHABLE="false"
+          for _ in $(seq 1 45); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$TUNNEL_URL/health" 2>/dev/null || echo 000)"
+            if [ "$CODE" = "200" ]; then
+              REACHABLE="true"
+              break
+            fi
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared stopped before becoming reachable"; exit 1; }
+            sleep 2
+          done
+          [ "$REACHABLE" = "true" ] || { echo "Quick Tunnel hostname never became reachable"; exit 1; }
+
           CALLBACK_READY="true"
           RELAY_URL="$TUNNEL_URL" RELAY_STATUS=ready node scripts/callback.mjs
           echo "Workerd relay is ready; the bot has been notified."
