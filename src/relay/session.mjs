@@ -254,35 +254,46 @@ function sanitizeMedia(media) {
   return { ...media, segments };
 }
 
-// Segment-name timestamps cannot be scaled by digit count alone: this
+// Segment-name timestamps cannot be scaled by digit count alone: one
 // origin's names carry 18 digits like a FILETIME, but consecutive names
 // increase by 384,000,000 per 3.84s segment (10ns units), not the
-// 38,400,000 a 100ns FILETIME would. Trusting the digit-count scale
-// made parsed segment spacing 10x the segment duration, so the common
-// time window held a single segment, sequence numbers jumped by 10,
-// and generated PROGRAM-DATE-TIME advanced 10x faster than real time.
-// Calibrate each track against itself: the median spacing between
-// consecutive segment start times must equal the median segment
-// duration; if it is off by a power of ten, rescale the whole track
-// (dividing preserves the sub-segment audio/video phase).
+// 38,400,000 a 100ns FILETIME would. Another origin (MBC ACTION,
+// measured 2026-12-22) carries audio names in 48kHz clock units:
+// +184,320 per 3.84s segment, so the digit-count scale read them as
+// seconds and the published MEDIA-SEQUENCE jumped 48,000 per segment,
+// throwing players behind the live window. A 90kHz PTS clock would
+// jump 90,000 the same way. No fixed list of unit scales covers every
+// origin clock, so calibrate each track against itself: the factor is
+// derived from the source itself as median spacing between consecutive
+// segment start times divided by median segment duration, whatever it
+// is (10, 48000, 90000, 1 for a true FILETIME). The rescale applies
+// only when the spacing is consistent -- every consecutive pair must
+// imply nearly the same factor -- so rounded-to-seconds names or a
+// genuine gap are never "corrected" into a wrong timeline. Dividing
+// preserves the sub-segment audio/video phase.
 function calibrateTimes(media, times) {
   if (!times) return times;
-  const spacings = [];
-  const durations = [];
+  const ratios = [];
   for (let i = 1; i < media.segments.length; i++) {
     const a = media.segments[i - 1];
     const b = media.segments[i];
     if (times[i - 1] === null || times[i] === null) continue;
     if (b.sequence !== a.sequence + 1 || b.discontinuity) continue;
     const spacing = times[i] - times[i - 1];
-    if (spacing > 0) { spacings.push(spacing); durations.push(a.duration); }
+    if (spacing > 0 && a.duration > 0) ratios.push(spacing / a.duration);
   }
-  if (!spacings.length) return times;
+  if (ratios.length < 2) return times;
   const median = values => [...values].sort((x, y) => x - y)[Math.floor(values.length / 2)];
-  const ratio = median(spacings) / median(durations);
-  const exponent = Math.round(Math.log10(ratio));
-  if (exponent === 0 || Math.abs(ratio / 10 ** exponent - 1) > 0.02) return times;
-  const factor = 10 ** exponent;
+  const factor = median(ratios);
+  if (!Number.isFinite(factor) || factor <= 0) return times;
+  // Already in seconds (true FILETIME, PDT, unix seconds): spacing
+  // equals duration, nothing to rescale.
+  if (Math.abs(factor - 1) <= 0.02) return times;
+  // Consistency check: a real clock unit gives the same factor on
+  // every pair (within name-rounding). Inconsistent ratios mean the
+  // names are not a clean clock; leave them untouched.
+  const consistent = ratios.every(ratio => Math.abs(ratio / factor - 1) <= 0.02);
+  if (!consistent) return times;
   return times.map(time => time === null ? null : time / factor);
 }
 
@@ -369,7 +380,8 @@ export class PlaylistSession {
     this.lastTrackError = null;
     this.stats = { advances: 0, regressionsHeld: 0, laggingHolds: 0,
       copyDeadlineHolds: 0, copyFailures: 0, pacedHolds: 0, pacedReleases: 0, restartsRemapped: 0,
-      maxPublishGapMs: 0, partialPublishes: 0, noAdvancePublishes: 0 };
+      maxPublishGapMs: 0, partialPublishes: 0, noAdvancePublishes: 0,
+      sequenceJumpsRepaired: 0 };
     // Detail of the most recent updateAll() for the poll scheduler:
     // a playlist body can change without the live edge advancing
     // (EXT-X-START jitter decay), and an advance can be partial
@@ -779,6 +791,48 @@ export class PlaylistSession {
     }
 
     this.refDuration = refDuration;
+
+    // ---- Published-sequence jump guard ------------------------------
+    // MEDIA-SEQUENCE must advance by exactly the number of new
+    // segments, never by a clock-unit factor. Calibration above fixes
+    // the known cause, but any residual scale error (or an origin
+    // clock jump) must not reach players: a segment already published
+    // keeps its published number, so a selection overlapping the
+    // published window is shifted until the overlapping segment
+    // matches. A selection with no overlap that jumps more than a
+    // whole window past the published end is capped to one window of
+    // advance with a discontinuity, the most a player can follow.
+    // Virtual-live VOD legitimately republishes the same URIs under
+    // continuing numbers at each loop, so it is exempt.
+    if (!this.vodMode && this.publishedEndSequence !== null) {
+      selections = selections.map((selected, i) => {
+        if (!selected.length) return selected;
+        const published = parsed[i].track.publisher.window.segments;
+        const byUri = new Map(published.map(seg => [seg.sourceUri, seg.sequence]));
+        const overlap = selected.find(segment => byUri.has(segment.uri));
+        let shift = 0;
+        if (overlap) {
+          const delta = byUri.get(overlap.uri) - overlap.sequence;
+          // A shift within one window is ordinary renumbering (a
+          // DUP/SKIP gap refills the window from one segment earlier);
+          // only a shift larger than the whole window is a clock-unit
+          // jump no player can follow.
+          if (Math.abs(delta) > selected.length) shift = delta;
+        } else if (selected.at(-1).sequence >
+            this.publishedEndSequence + capacity) {
+          shift = (this.publishedEndSequence + capacity) -
+            selected.at(-1).sequence;
+        }
+        if (!shift) return selected;
+        this.stats.sequenceJumpsRepaired++;
+        return selected.map((segment, index) => ({
+          ...segment,
+          sequence: segment.sequence + shift,
+          discontinuity: segment.discontinuity ||
+            (!overlap && index === 0),
+        }));
+      });
+    }
 
     // ---- Monotonic publish guard -----------------------------------
     // Nothing published may move backwards: not MEDIA-SEQUENCE (trim
