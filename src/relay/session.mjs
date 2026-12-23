@@ -805,7 +805,18 @@ export class PlaylistSession {
         this.timelineLastEnd = commonEnd;
       }
       selections = selections.map(selected => selected.map((segment, index) => {
-        const derived = this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000;
+        // Anchor the published clock to the live edge on every cycle
+        // instead of to a session-lifetime anchor derived from the origin's
+        // own segment names. With an origin whose names are an absolute
+        // clock (this one: FILETIME-style, 38,400,000 per 3.84s segment)
+        // the anchor can end up hours from real time and every published
+        // PROGRAM-DATE-TIME inherits the offset (measured 2026-12-23:
+        // 09:43:07Z published at 13:58:43Z, a constant 4h15m36s behind).
+        // Distances between segments are unchanged, so cross-track sync,
+        // sequence numbers and the window are untouched.
+        const derived = Number.isFinite(commonEnd)
+          ? Math.round(this.now() - (commonEnd - segment.startTime) * 1000)
+          : this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000;
         // saneProgramDateTime only rejects a corrupt SOURCE date; when the
         // origin carries no date at all this generated value is what gets
         // published, so it needs the same sanity check.
