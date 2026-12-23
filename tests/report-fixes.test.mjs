@@ -208,11 +208,13 @@ test('CODECS HE-AAC declaration preserved and BANDWIDTH covers measured peak + a
   assert.doesNotMatch(master, /mp4a\.40\.2/);
   const bandwidths = [...master.matchAll(/(?:^|[:,])BANDWIDTH=(\d+)/gm)].map(m => Number(m[1]));
   // 720p measured peak 2,460,000*8/3.84 = 5,125,000; audio peak
-  // 67,000*8/3.84 = 139,583; (5,125,000+139,583)*1.15 = 6,054,271
-  // -> rounded up to 6,060,000. Declared was 4,596,000.
-  assert.ok(bandwidths.includes(6_060_000), `bandwidths: ${bandwidths}`);
-  assert.ok(Math.max(...bandwidths) > 6_096_000, '1080p also raised above declared');
-  for (const bw of bandwidths) assert.ok(bw > 1_096_000 || bw === bandwidths[0]);
+  // 67,000*8/3.84 = 139,583. The origin declares 4,596,000, within 1.35x of
+  // the measurement, so the declaration is published as declared rather
+  // than inflated to measured + 15%.
+  assert.ok(bandwidths.includes(4_596_000), `bandwidths: ${bandwidths}`);
+  assert.ok(bandwidths.includes(6_096_000), '1080p published as declared');
+  assert.ok(Math.max(...bandwidths) <= 6_096_000, 'nothing above the top declaration');
+  for (const bw of bandwidths) assert.ok(bw >= 1_096_000);
 });
 
 test('TARGETDURATION and EXT-X-START are unified across renditions', async () => {

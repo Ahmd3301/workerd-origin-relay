@@ -160,6 +160,11 @@ export const BANDWIDTH_HEADROOM = 1.15;
 // players fetch the master once.
 export const BANDWIDTH_MIN_SAMPLES = 7;
 export const BANDWIDTH_RAISE_MIN_SAMPLES = 4;
+// How far above the measured peak a declaration may sit and still be
+// published verbatim. VBR peaks run above nominal; a declaration that
+// overshoots the measurement by more than this is not describing the
+// stream it labels.
+export const BANDWIDTH_DECLARED_BAND = 1.35;
 // Floors are a guard against a quiet stretch understating a
 // full-match peak, not a second declaration: the previous floors
 // (720p 3.50M, 1080p 4.50M) sat well above measured peak + audio +
@@ -187,19 +192,20 @@ export function correctedBandwidth(attrs, publisher, audioPeak) {
   const measuredTotal = publisher.peakBitrate + (audioPeak || 0);
   const measured = Math.ceil(measuredTotal * BANDWIDTH_HEADROOM / 10000) * 10000;
   if (publisher.sampleCount >= BANDWIDTH_MIN_SAMPLES) {
-    // The sole master is frozen from the first window, so a quiet
-    // first window must not understate the peak a later segment
-    // reaches (field report: 720p published 4.43M from the first
-    // window, later segments measured 5.18M; the origin had declared
-    // 4.596M). When the declaration is in the same range as the
-    // measurement (within 1.5x), it is the encoder's nominal rate
-    // and floors the value with extra headroom for peak overshoot.
-    // A declaration far above the measurement (Madrid: 7.94M vs
-    // 3.79M measured) is the inflated kind and stays ignored.
-    const declaredGuard = declared > measuredTotal &&
-        declared <= measuredTotal * 1.5
-      ? Math.ceil(declared * 1.2 / 10000) * 10000 : 0;
-    return Math.max(measured, declaredGuard, bandwidthFloor(attrs));
+    // The origin's declaration is the rate its ladder was built for, which
+    // is the number a player's ABR is meant to weigh, so it is published
+    // verbatim whenever the measurement corroborates it. This code used to
+    // add 15% headroom to the measurement and then a further 20% over the
+    // declaration: on the 2026-12-23 origin it published 7,120,000 and
+    // 5,300,000 for renditions declared at 6,096,000 and 4,596,000 (+17%
+    // and +15%), which biased ABR toward lower renditions for no gain.
+    // A declaration far above the measurement is the inflated kind
+    // (Madrid: 7.94M declared, 3.79M measured) and is still ignored in
+    // favour of the measurement, so one origin's lie cannot set the value.
+    if (declared > 0 && declared <= measuredTotal * BANDWIDTH_DECLARED_BAND) {
+      return declared;
+    }
+    return Math.max(measured, bandwidthFloor(attrs));
   }
   if (publisher.sampleCount >= BANDWIDTH_RAISE_MIN_SAMPLES && measured > declared) {
     return measured;

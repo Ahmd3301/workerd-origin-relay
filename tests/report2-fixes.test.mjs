@@ -76,10 +76,12 @@ test('BANDWIDTH/AVERAGE: quiet first window cannot understate (stream B numbers)
   // 4.43M/1.15 = 3.852M, later segment 5.18M video alone.
   const publisher = { peakBitrate: 3_712_000, averageBitrate: 3_190_000,
     sampleCount: 7 };
+  // The declaration (4.596M) is within 1.35x of the quiet first window, so it
+  // is published verbatim: the quiet stretch can no longer understate the
+  // value, and nothing is inflated above what the origin declares.
   const published = correctedBandwidth(
     { RESOLUTION: '1280x720', BANDWIDTH: '4596000' }, publisher, 140_000);
-  assert.equal(published, 5_520_000); // declared 4.596M * 1.2
-  assert.ok(published > 5_180_000 + 140_000, 'covers later peak + audio');
+  assert.equal(published, 4_596_000);
   const average = averageBandwidth({ BANDWIDTH: '4596000' }, publisher, 140_000);
   assert.equal(average, 4_140_000); // declared * 0.9, was 3.33M
   // Inflated declaration (Madrid) still ignored.

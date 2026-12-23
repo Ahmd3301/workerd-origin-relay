@@ -121,10 +121,12 @@ test('BANDWIDTH floor never exceeds a genuinely lower declaration; no resolution
   assert.equal(bandwidthFloor({ RESOLUTION: '1920x1080', BANDWIDTH: '7940000' }), 4_200_000);
   assert.equal(bandwidthFloor({ RESOLUTION: '1920x1080', BANDWIDTH: '3000000' }), 3_000_000);
   assert.equal(bandwidthFloor({ BANDWIDTH: '7940000' }), 0);
-  // Measured above declared still raises (previous origin shape).
+  // Measured above declared publishes the declaration (2026-12-23 policy:
+  // the origin's nominal rate, corroborated by the measurement, is what ABR
+  // should weigh; the old value here was measured + 15% + a further 20%).
   const publisher = { peakBitrate: 5_125_000, sampleCount: 7 };
   assert.equal(correctedBandwidth(
-    { RESOLUTION: '1280x720', BANDWIDTH: '4596000' }, publisher, 139_583), 6_060_000);
+    { RESOLUTION: '1280x720', BANDWIDTH: '4596000' }, publisher, 139_583), 4_596_000);
   // Too few samples (< first window) and measured below declared:
   // declaration kept only until the first window is measured.
   assert.equal(correctedBandwidth(
