@@ -821,9 +821,16 @@ export class PlaylistSession {
         // 09:43:07Z published at 13:58:43Z, a constant 4h15m36s behind).
         // Distances between segments are unchanged, so cross-track sync,
         // sequence numbers and the window are untouched.
-        const derived = Number.isFinite(commonEnd)
-          ? Math.round(this.now() - (commonEnd - segment.startTime) * 1000)
-          : this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000;
+        // A segment's date must not move between refreshes: hls.js anchors
+        // its media timeline to PROGRAM-DATE-TIME, so a date that slides by
+        // the poll interval makes the live edge and latency jitter with it
+        // (measured 2026-12-23: the same segment republished as 15:08:48.191
+        // then 15:08:51.884, latency swinging 7.5s to 34s, player stalls with
+        // 9.7s buffered). Both terms below are fixed for the session, so the
+        // date of a segment cannot move; the anchor is wall-clock based (set
+        // from now at establishment, re-anchored only on a drift beyond the
+        // sanity window).
+        const derived = this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000;
         // saneProgramDateTime only rejects a corrupt SOURCE date; when the
         // origin carries no date at all this generated value is what gets
         // published, so it needs the same sanity check.
