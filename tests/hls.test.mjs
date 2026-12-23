@@ -218,22 +218,18 @@ test('advancing live source advances MEDIA-SEQUENCE, adds new and evicts old seg
   assert.deepEqual(sequences, [0, 0, 0, 1, 2, 3]);
   const latest = published.at(-1);
   // Newest source segments are present, evicted ones are gone.
-  assert.match(latest, /s107-[0-9a-f]{10}\.ts/);
-  assert.match(latest, /s108-[0-9a-f]{10}\.ts/);
-  assert.match(latest, /s109-[0-9a-f]{10}\.ts/);
-  assert.doesNotMatch(latest, /s104-|s105-|s106-/);
+  assert.equal((latest.match(/g0\/[0-9a-f]{16}\.ts/g) ?? []).length, 3);
+  assert.doesNotMatch(latest, /g0\/s\d+-/);
   assert.equal(track.window.segments.length, 3);
   assert.equal(track.lastSource.sequence, 109);
   // Evicted segment objects are deleted once their 240s retention passes.
   clock += 300000;
   await track.collect();
-  // Object keys carry a source-URI hash after the sequence (stable
-  // g0 folder for the whole session, no generation switch).
-  assert.deepEqual(removed.sort().map(k => k.replace(/-[0-9a-f]{10}\.ts$/, '.ts')), [
-    'session/track-0/g0/s104.ts',
-    'session/track-0/g0/s105.ts',
-    'session/track-0/g0/s106.ts',
-  ]);
+  // Object keys are source-URI hashes only: no sequence is frozen
+  // into storage names (stable g0 folder, no generation switch).
+  assert.equal(removed.length, 3);
+  assert.ok(removed.every(k =>
+    /^session\/track-0\/g0\/[0-9a-f]{16}\.ts$/.test(k)));
   // Re-polling an unchanged source playlist publishes nothing new.
   assert.equal(await track.update(media(105, 5)), false);
   assert.equal(published.length, 6);

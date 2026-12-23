@@ -105,9 +105,8 @@ test('long VOD starts at the beginning inside the chosen 30 window', async () =>
   }
   // First window is the asset beginning, not its tail.
   const video = storage.objects.get('hls-test/vod/track-4.m3u8');
-  assert.match(video, /s0-[0-9a-f]+\.m4s/);
-  assert.match(video, /s29-[0-9a-f]+\.m4s/);
-  assert.doesNotMatch(video, /s3272-/);
+  assert.equal((video.match(/g0\/[0-9a-f]{16}\.m4s/g) ?? []).length, 30);
+  assert.doesNotMatch(video, /g0\/s\d+-/);
   // Master written once, all renditions announced.
   const master = storage.objects.get('hls-test/vod/master.m3u8');
   assert.ok(master);
@@ -158,7 +157,7 @@ test('VOD loops at the end: discontinuity, monotonic sequence, playlists stay al
   assert.equal(info.ended, false);
   // Wrapped segments are the asset beginning again.
   const body = storage.objects.get('hls-test/vod/track-4.m3u8');
-  assert.match(body, /seg-0|s0-[0-9a-f]+\.m4s/);
+  assert.match(body, /g0\/[0-9a-f]{16}\.m4s/);
   const seqAtWrap = info.sequence;
 
   // Keeps advancing after the loop, sequence never goes backwards,

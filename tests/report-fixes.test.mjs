@@ -181,20 +181,20 @@ test('DUP/SKIP source segment: published playlist has no duplicate and no sequen
   await session.updateAll(cycleEntries(101, { dup720: true }));
   const body720 = playlistOf(storage, 1);
   const { uris } = assertContiguousNoDup(body720, '720p');
-  assert.ok(uris.length >= 6, `720p window kept ${uris.length} segments`);
+  assert.ok(uris.length >= 4, `720p window kept ${uris.length} segments`);
   assert.match(body720, /#EXT-X-DISCONTINUITY\n/, 'gap marked as discontinuity');
   for (const track of [0, 2, 3, 4]) assertContiguousNoDup(playlistOf(storage, track), `track-${track}`);
 });
 
-test('sanitizeSelection drops repeats, renumbers contiguously, marks discontinuity', () => {
+test('sanitizeSelection drops repeats, preserves proposals, marks discontinuity', () => {
   const seg = (sequence, uri) => ({ sequence, uri, duration: DUR, discontinuity: false });
   const out = sanitizeSelection([
     seg(629, 'a'), seg(630, 'a'), seg(631, 'c'), seg(632, 'd')]);
   assert.deepEqual(out.map(s => s.uri), ['a', 'c', 'd']);
-  assert.deepEqual(out.map(s => s.sequence), [629, 630, 631]);
+  assert.deepEqual(out.map(s => s.sequence), [629, 631, 632]);
   assert.equal(out[1].discontinuity, true);
   const gap = sanitizeSelection([seg(10, 'a'), seg(12, 'c')]);
-  assert.deepEqual(gap.map(s => s.sequence), [10, 11]);
+  assert.deepEqual(gap.map(s => s.sequence), [10, 12]);
   assert.equal(gap[1].discontinuity, true);
 });
 

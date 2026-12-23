@@ -767,69 +767,47 @@ export class PlaylistSession {
         programDateTime: segment.programDateTime ??
           new Date(this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000).toISOString(),
       })));
-      // Sequence numbers must increase by exactly one per segment;
-      // anything else breaks players even when the segments
-      // themselves are synchronized. A track with a missing source
-      // segment is renumbered contiguously from its own first
-      // sequence and the segment after the gap becomes a
-      // discontinuity; healthy tracks keep their shared numbers and
-      // PROGRAM-DATE-TIME keeps the repaired track in sync. (The old
-      // code renumbered every track from one base, which preserved
-      // the duplicate URI that caused the jump.)
-      selections = selections.map(selected => {
-        const brokenAt = selected.findIndex((segment, i) => i > 0 &&
-          segment.sequence !== selected[i - 1].sequence + 1);
-        if (brokenAt === -1) return selected;
-        const base = selected[0].sequence;
-        return selected.map((segment, i) => ({
-          ...segment,
-          sequence: base + i,
-          discontinuity: segment.discontinuity ||
-            (i > 0 && segment.sequence !== selected[i - 1].sequence + 1),
-        }));
-      });
+      // Proposal numbers come from the common timeline. A missing
+      // source segment leaves a proposal gap and marks a
+      // discontinuity; it must NOT renumber the selection
+      // contiguously from its first segment. That renumbering moved
+      // overlapping segments by one number between playlists and
+      // produced media sequence mismatch. Identity reconciliation
+      // below anchors known segments and assigns only new tail
+      // segments, allowing a shorter window when a candidate segment
+      // would reuse a number.
+      selections = selections.map(selected => selected.map((segment, i) => ({
+        ...segment,
+        discontinuity: segment.discontinuity ||
+          (i > 0 && segment.sequence !== selected[i - 1].sequence + 1),
+      })));
     }
 
     this.refDuration = refDuration;
 
     // ---- Published-sequence jump guard ------------------------------
-    // MEDIA-SEQUENCE must advance by exactly the number of new
-    // segments, never by a clock-unit factor. Calibration above fixes
-    // the known cause, but any residual scale error (or an origin
-    // clock jump) must not reach players: a segment already published
-    // keeps its published number, so a selection overlapping the
-    // published window is shifted until the overlapping segment
-    // matches. A selection with no overlap that jumps more than a
-    // whole window past the published end is capped to one window of
-    // advance with a discontinuity, the most a player can follow.
-    // Virtual-live VOD legitimately republishes the same URIs under
-    // continuing numbers at each loop, so it is exempt.
+    // Identity reconciliation below anchors any known segment at its
+    // fixed number, whatever the proposal shift (one segment or a
+    // clock-unit factor). The only proposal repair needed before it
+    // is a no-overlap selection jumping more than a whole window past
+    // the published end: cap its advance to one window with a
+    // discontinuity, the most a player can follow. Virtual-live VOD
+    // identities are loop occurrences, so the same URI can receive a
+    // later number at the next loop without reusing an old number.
     if (!this.vodMode && this.publishedEndSequence !== null) {
       selections = selections.map((selected, i) => {
         if (!selected.length) return selected;
-        const published = parsed[i].track.publisher.window.segments;
-        const byUri = new Map(published.map(seg => [seg.sourceUri, seg.sequence]));
-        const overlap = selected.find(segment => byUri.has(segment.uri));
-        let shift = 0;
-        if (overlap) {
-          const delta = byUri.get(overlap.uri) - overlap.sequence;
-          // A shift within one window is ordinary renumbering (a
-          // DUP/SKIP gap refills the window from one segment earlier);
-          // only a shift larger than the whole window is a clock-unit
-          // jump no player can follow.
-          if (Math.abs(delta) > selected.length) shift = delta;
-        } else if (selected.at(-1).sequence >
-            this.publishedEndSequence + capacity) {
-          shift = (this.publishedEndSequence + capacity) -
-            selected.at(-1).sequence;
-        }
-        if (!shift) return selected;
+        const publisher = parsed[i].track.publisher;
+        const hasKnown = selected.some(segment => publisher.hasIdentity(segment));
+        if (hasKnown || selected.at(-1).sequence <=
+            this.publishedEndSequence + capacity) return selected;
+        const shift = (this.publishedEndSequence + capacity) -
+          selected.at(-1).sequence;
         this.stats.sequenceJumpsRepaired++;
         return selected.map((segment, index) => ({
           ...segment,
           sequence: segment.sequence + shift,
-          discontinuity: segment.discontinuity ||
-            (!overlap && index === 0),
+          discontinuity: segment.discontinuity || index === 0,
         }));
       });
     }
@@ -859,15 +837,19 @@ export class PlaylistSession {
     // edge and remaps immediately.
     if (this.publishedEndSequence !== null &&
         candidateEnd < this.publishedEndSequence) {
-      const publishedUris = new Set(coreIndices.flatMap(i =>
-        parsed[i].track.publisher.window.segments.map(seg => seg.sourceUri)));
       const overlaps = coreIndices.some(i =>
-        selections[i].some(segment => publishedUris.has(segment.uri)));
+        selections[i].some(segment =>
+          parsed[i].track.publisher.hasIdentity(segment)));
       if (!overlaps && Number.isFinite(candidateEnd)) {
         this.pendingRestartCycles++;
         const farReset = candidateEnd <= this.publishedEndSequence - capacity;
         if (farReset || this.pendingRestartCycles >= 2) {
-          const delta = (this.publishedEndSequence + 1) - candidateEnd;
+          const candidateStart = Math.min(...coreIndices
+            .map(i => selections[i][0]?.sequence ?? Infinity));
+          // The whole restart window begins after the last published
+          // number. Anchoring only its end there reused the previous
+          // window's numbers for different segments.
+          const delta = (this.publishedEndSequence + 1) - candidateStart;
           const nowMs = this.now();
           selections = selections.map(selected => {
             let cursor = nowMs;
@@ -906,6 +888,23 @@ export class PlaylistSession {
     } else {
       this.pendingRestartCycles = 0;
     }
+
+    // Structural identity allocation, before cap/smoothing trimming:
+    // known segments keep their numbers, unknown segments that would
+    // reuse a number are omitted (shorter window), and held segments
+    // keep their reservation for the next cycle.
+    selections = selections.map((selected, i) => {
+      const reconciled =
+        parsed[i].track.publisher.reconcileSelection(selected);
+      if (reconciled.length !== selected.length ||
+          reconciled.some((segment, j) =>
+            segment.sequence !== selected[j]?.sequence)) {
+        this.stats.sequenceJumpsRepaired++;
+      }
+      return reconciled;
+    });
+    candidateEnd = Math.max(...coreIndices
+      .map(i => endSequenceOf(selections[i]) ?? -Infinity));
 
     selections = selections.map((selected, i) => {
       const publishedStart = parsed[i].track.publisher.publishedStartSequence;
@@ -1321,8 +1320,10 @@ export class PlaylistSession {
         const index = ((current - (keep - 1 - k)) % count + count) % count;
         const segment = segments[index];
         if (k < keep - 1) cursor -= segment.duration;
+        const occurrenceLoop = index > current ? loop - 1 : loop;
         windowSegments[k] = {
           ...segment,
+          identityKey: `vod:${occurrenceLoop}:${index}`,
           sequence: 0,
           startTime: cursor,
           programDateTime: null,
@@ -1339,6 +1340,7 @@ export class PlaylistSession {
       };
       const nextIndex = (current + 1) % count;
       this.vodNext.set(track.source, { ...segments[nextIndex],
+        identityKey: `vod:${nextIndex === 0 ? loop + 1 : loop}:${nextIndex}`,
         discontinuity: nextIndex === 0 });
     }
   }
