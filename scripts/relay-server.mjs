@@ -242,7 +242,13 @@ export function createRelayServer({
     const prev = hlsFailures.get(id);
     const count = ranMs > 300000 || !prev || prev.sessionKey !== sessionKey
       ? 1 : prev.count + 1;
-    const delayMs = Math.min(300000, 90000 * 2 ** count);
+    // A session that ran healthily for minutes then died (Bb freeze)
+    // revives after 30s, not 180s; repeated quick deaths double
+    // 30/60/120/240 to the 300s cap, so a dead source is never
+    // hammered and desired-state review (20s) only restarts when
+    // retryAt passes.
+    const delayMs = ranMs > 300000 ? 30000
+      : Math.min(300000, 90000 * 2 ** count);
     hlsFailures.set(id, { count, sessionKey, retryAtMs: now() + delayMs });
   }
 
