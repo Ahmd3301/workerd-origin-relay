@@ -93,12 +93,13 @@ export async function pollSession({
   // holding the whole publish cycle: at 2500ms one slow track added
   // up to 2.5s to every viewer's latency.
   playlistTimeoutMs = null, periodMs = null, now = Date.now,
+  staleFatalMs = null, maxConsecutiveFailures = 12,
 }) {
   const master = await readPlaylist(source, signal);
   const tracks = session.discover(master, source);
   const state = new Map(tracks.map(track => [track,
     { last: null, pending: null, pendingSince: 0, fetchId: 0, acceptedId: 0,
-      maxEndSeq: null, regressions: 0 }]));
+      maxEndSeq: null, regressions: 0, errorStreak: 0 }]));
   let failures = 0;
   let unchangedStreak = 0;
   let partialStreak = 0;
@@ -112,6 +113,7 @@ export async function pollSession({
   let nextAt = now();
   let prevInfo = null;
   let heldOnly = false;
+  let allStaleSince = null;
 
   // Source playlist fetches measured 0.34-0.92s for one track; the
   // old fixed 800ms deadline routinely reused a stale playlist for
@@ -172,9 +174,11 @@ export async function pollSession({
               entry.last = text;
             }
           }
+          entry.errorStreak = 0;
           if (entry.pending === pending) entry.pending = null;
           return entry.last ?? text;
         }, error => {
+          entry.errorStreak++;
           if (entry.pending === pending) entry.pending = null;
           throw error;
         });
@@ -252,6 +256,28 @@ export async function pollSession({
         }
         if (!entries.length) throw results[0].reason;
       }
+      // Fatal-stale escalation (Bb, 2026-12-23): when every track
+      // fetch fails (expired signed track URLs / source 403 from the
+      // runner), fetchTrack returns the last playlist, updateAll
+      // succeeds on stale data, failures reset, and the session
+      // looks healthy while the published edge freezes forever --
+      // desired-state review keeps it because state never becomes
+      // error. A fresh-but-unchanged source is legitimate and never
+      // escalates; only all-tracks-failing for a sustained window
+      // kills the session so the relay revives it (re-discovering
+      // the master for fresh signed URLs) under bounded backoff.
+      const activeEntries = activeTracks.map(track => state.get(track));
+      if (activeEntries.length &&
+          activeEntries.every(entry => entry.errorStreak > 0)) {
+        allStaleSince ??= now();
+        const fatalMs = staleFatalMs ??
+          Math.max(45000, (session.refDuration || 0) * 12000);
+        if (now() - allStaleSince >= fatalMs) {
+          const fatal = new Error('Source playlists unreachable on every track; session revival required');
+          fatal.fatalSession = true;
+          throw fatal;
+        }
+      } else allStaleSince = null;
       changed = await session.updateAll(entries);
       // staticSource is only known after the first updateAll parses
       // the ended playlists, so cache for reuse here, not at fetch.
@@ -270,6 +296,13 @@ export async function pollSession({
       if (signal?.aborted) break;
       failures++;
       onError({ error, failures });
+      // Same freeze, other door: every copy/R2 publish failing
+      // throws each cycle, but the loop retried the identical dead
+      // session forever (retention then deleted the frozen
+      // window's segments, leaving 404s behind a 200 playlist).
+      // Bounded consecutive failures end the session; the relay
+      // revives it under backoff instead of freezing indefinitely.
+      if (error.fatalSession || failures >= maxConsecutiveFailures) throw error;
     }
     const segmentMs = session.refDuration ? session.refDuration * 1000 : null;
     const info = session.lastPublishInfo;
