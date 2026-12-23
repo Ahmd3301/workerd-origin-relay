@@ -1,7 +1,7 @@
 // Simulation tests for the stream3 field failures: publish gaps
 // 7-13s with +2/+3 jumps, MEDIA-SEQUENCE regressions (255->253,
 // 274->273, 280->279), generation folder switches g2->g5, fragile
-// EXT-X-START -4.480, and BANDWIDTH still 1.4-2.5x measured.
+// EXT-X-START -7.680, and BANDWIDTH still 1.4-2.5x measured.
 // No network, no R2, no stream: fake storage, fake clock where the
 // mechanism is time-based, real timers only for copy/fetch latency.
 import test from 'node:test';
@@ -237,7 +237,7 @@ test('copy failure on one track: others publish, no throw, track recovers; all-c
   assert.equal(failureBackoffMs(9, null), 30000, 'long ladder only before first segment');
 });
 
-test('source delay then jump: START adapts back for joiners, then decays to -4.480 when regular', async () => {
+test('source delay then jump: START adapts back for joiners, then decays to -7.680 when regular', async () => {
   const storage = fakeStorage();
   let clock = 1_000_000;
   const session = makeSession(storage, { now: () => clock });
@@ -250,15 +250,15 @@ test('source delay then jump: START adapts back for joiners, then decays to -4.4
   await cycle(100, 0);
   await cycle(101, 3840);
   await cycle(102, 3840);
-  assert.deepEqual(starts, [-4.48, -4.48, -4.48], 'regular: ~5s latency offset');
+  assert.deepEqual(starts, [-7.68, -7.68, -7.68], 'regular: ~8s latency offset');
   // Origin freezes ~2 segment periods, then jumps +3 segments.
   await cycle(105, 3840 * 3);
   await cycle(106, 3840);
-  assert.ok(starts.at(-1) <= -8,
+  assert.ok(starts.at(-1) <= -11,
     `after irregular publish START=${starts.at(-1)} gives joiners buffer`);
   // Regular publishes decay the extra back to the low-latency offset.
   for (let from = 107; from <= 114; from++) await cycle(from, 3840);
-  assert.equal(starts.at(-1), -4.48, 'decayed back to -4.480');
+  assert.equal(starts.at(-1), -7.68, 'decayed back to -7.680');
   assert.ok(session.stats.maxPublishGapMs >= 3840 * 3);
 });
 

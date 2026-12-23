@@ -105,12 +105,13 @@ test('perfection: BANDWIDTH is measured peak +15%, not 2x average', () => {
   assert.ok(published / 7940000 < 0.55);
 });
 
-test('perfection: 12.6s gap vs buffer and ~5s regular latency tradeoff', () => {
+test('perfection: 12.6s gap vs buffer and ~8s regular latency tradeoff', () => {
   const seg = 3.84;
   const offset = startOffsetSeconds(seg, 7 * seg);
-  assert.ok(Math.abs(offset - 4.48) < 1e-9);
-  // Regular publishing: offset + publish lag budget 0.52s = 5.0s.
-  assert.ok(Math.abs(offset + 0.52 - 5.0) < 1e-9);
+  assert.ok(Math.abs(offset - 7.68) < 1e-9);
+  // Regular publishing: offset + publish lag budget 0.52s = 8.2s. The target
+  // moved from ~5s to ~8s when the lead went from one segment to two.
+  assert.ok(Math.abs(offset + 0.52 - 8.2) < 1e-9);
   // Player buffer at liveSync 2 segments; a 12.6s publish gap drains it.
   const buffer = 2 * seg;
   assert.ok(Math.abs((12.6 - buffer) - 4.92) < 1e-9); // stall seconds

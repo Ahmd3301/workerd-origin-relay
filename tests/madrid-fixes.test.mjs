@@ -165,57 +165,69 @@ test('EXT-X-START is engine-owned, unified, one segment + margin on every rendit
     // Window stays 7 segments: rewind/stall buffer, not latency.
     assert.equal(body.split('\n').filter(l => l && !l.startsWith('#')).length, 7);
   }
-  assert.deepEqual([...starts], ['-4.480'],
+  assert.deepEqual([...starts], ['-7.680'],
     'not origin -25 clamped to -23.040, not -12');
-  assert.ok(Math.abs(startOffsetSeconds(3.84, 7 * 3.84) - 4.48) < 1e-9);
-  assert.equal(startOffsetSeconds(6, 42), 7);
-  assert.equal(startOffsetSeconds(2, 14), 2.5);
+  assert.ok(Math.abs(startOffsetSeconds(3.84, 7 * 3.84) - 7.68) < 1e-9);
+  assert.equal(startOffsetSeconds(6, 42), 12);
+  assert.equal(startOffsetSeconds(2, 14), 4);
   // Small window: never point before the window start.
   assert.ok(startOffsetSeconds(3.84, 3.84) <= 3.84);
 });
 
-test('latency simulation: publish lag + start offset vs the 5s target', () => {
-  // Definitions (seconds). Source live edge = end of newest source
-  // segment. L = publish lag: that segment appearing at the origin
-  // to the engine playlist referencing it being published.
-  // S = |EXT-X-START|. Viewer latency behind the source edge = L + S.
-  // Stability floor: segments arrive whole every DUR, so the viewer
-  // position must satisfy S >= DUR + f, where f is the player's
-  // playlist-reload + segment-fetch time after publication; closer
-  // than that stalls once per segment. Hence L + S >= DUR + f + L:
-  // with DUR=3.84 the 5s budget leaves only 1.16s for f + L combined.
-  const S = startOffsetSeconds(DUR, 7 * DUR); // 4.48, f budget 0.64
-  assert.ok(Math.abs(S - 4.48) < 1e-9);
-  assert.ok(Math.abs((S - DUR) - 0.64) < 1e-9, 'player reload/fetch margin');
+test('latency simulation: publish lag + start offset vs the 8s target', () => {
+  // Two segments of lead (S = 7.68 at DUR 3.84) replaced one segment of
+  // lead (4.48): the target moved from ~5s to ~8s on purpose, because a
+  // single segment of lead starved on the origin's own jitter (three
+  // stalls in a 30-minute field run) while two segments ride one missed
+  // publish through.
+  const S = startOffsetSeconds(DUR, 7 * DUR); // 7.68
+  assert.ok(Math.abs(S - 7.68) < 1e-9);
+  assert.ok(Math.abs((S - DUR) - 3.84) < 1e-9, 'one extra segment of lead beyond the first');
 
-  // Component budgets (assumptions, stated in the report):
-  // fetch = 6 playlists in parallel; copy = one new segment per
-  // track in parallel (Madrid 1080p peak segment = 1.75MB);
-  // publish = playlist PUTs in parallel.
   const fetch = 0.15, copy = 0.35, publish = 0.10;
   const rest = fetch + copy + publish; // 0.60
-
-  // Old: fixed 2s poll grid => detection avg 1.0 / worst 2.0;
-  // S inherited: 12 (previous origin) or 23.04 (Madrid clamp).
-  const oldL = { avg: 1.0 + rest, worst: 2.0 + rest };
-  assert.ok(Math.abs((oldL.avg + 23.04) - 24.64) < 1e-9);
-  assert.ok(Math.abs((oldL.avg + 12) - 13.60) < 1e-9);
-
-  // New: boundary-aligned poll + 350ms retry => detection
-  // avg ~0.18 / worst ~0.53 (lead 350ms, retry 350ms).
   const newL = { avg: 0.18 + rest, worst: 0.53 + rest };
   const total = { avg: newL.avg + S, worst: newL.worst + S };
-  // Honest result under these budgets: ~5.26s avg / ~5.61s worst
-  // behind the source edge. <=5s needs L <= 0.52s at S=4.48, or a
-  // smaller S bought with stall margin (S=4.24 => f budget 0.40).
-  assert.ok(total.avg > 5 && total.avg < 5.4, `avg total ${total.avg}`);
-  assert.ok(total.worst > total.avg && total.worst < 5.8, `worst total ${total.worst}`);
-  assert.ok(Math.abs((5 - S) - 0.52) < 1e-9, 'publish-lag budget for <=5s at S=4.48');
-  // If copy+fetch+publish run faster (rest=0.34), <=5s avg holds:
-  assert.ok(0.18 + 0.34 + S <= 5.0);
-  // Age of the newest published segment's media end adds the source
-  // granularity: at a random instant it is L + [0, DUR), avg L+1.92.
+  assert.ok(total.avg > 8 && total.avg < 8.6, `avg total ${total.avg}`);
+  assert.ok(total.worst > total.avg && total.worst < 9.0, `worst total ${total.worst}`);
+  assert.ok(total.avg > 5.0, 'the old 5s target is not reachable at this offset by design');
   assert.ok(Math.abs((newL.avg + DUR / 2) - 2.70) < 1e-9);
+});
+
+test('peak estimate: one anomalous segment cannot lock BANDWIDTH (p98, rolling)', () => {
+  const normal = Array.from({ length: 100 }, () => 2_832_000);
+  assert.equal(peakBitrateEstimate(normal), 2_832_000);
+  assert.equal(peakBitrateEstimate([...normal, 9_000_000]), 2_832_000,
+    'single 3.2x outlier excluded');
+  const sustained = [...normal.slice(0, 90),
+    ...Array.from({ length: 10 }, () => 3_600_000)];
+  assert.equal(peakBitrateEstimate(sustained), 3_600_000,
+    'sustained higher peak registers');
+  assert.equal(peakBitrateEstimate([]), 0);
+});
+
+test('EXT-X-START is engine-owned, unified, one segment + margin on every rendition', async () => {
+  const storage = fakeStorage();
+  let clock = 1_000_000;
+  const session = new PlaylistSession({
+    baseKey: 'hls-test/madrid', storage, capacity: 7, now: () => clock });
+  session.discover(MASTER, BASE);
+  await session.updateAll(cycleEntries(100));
+  const starts = new Set();
+  for (let track = 0; track < 5; track++) {
+    const body = storage.objects.get(`hls-test/madrid/track-${track}.m3u8`);
+    assert.ok(body, `track-${track} published`);
+    starts.add(body.match(/#EXT-X-START:TIME-OFFSET=(-?[0-9.]+)/)?.[1]);
+    // Window stays 7 segments: rewind/stall buffer, not latency.
+    assert.equal(body.split('\n').filter(l => l && !l.startsWith('#')).length, 7);
+  }
+  assert.deepEqual([...starts], ['-7.680'],
+    'not origin -25 clamped to -23.040, not -12');
+  assert.ok(Math.abs(startOffsetSeconds(3.84, 7 * 3.84) - 7.68) < 1e-9);
+  assert.equal(startOffsetSeconds(6, 42), 12);
+  assert.equal(startOffsetSeconds(2, 14), 4);
+  // Small window: never point before the window start.
+  assert.ok(startOffsetSeconds(3.84, 3.84) <= 3.84);
 });
 
 test('poll scheduling: boundary-aligned after a change, quick retry when unchanged', () => {

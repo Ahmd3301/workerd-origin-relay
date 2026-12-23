@@ -230,7 +230,7 @@ test('TARGETDURATION and EXT-X-START are unified across renditions', async () =>
     starts.add(body.match(/#EXT-X-START:TIME-OFFSET=(-?[0-9.]+)/)?.[1]);
   }
   assert.deepEqual([...targets], ['4'], 'one target duration (ceil of 3.84s)');
-  assert.deepEqual([...starts], ['-4.480'],
+  assert.deepEqual([...starts], ['-7.680'],
     'one engine-owned start offset (one 3.84s segment + 0.64 margin), not origin -12 vs -23.040');
 });
 

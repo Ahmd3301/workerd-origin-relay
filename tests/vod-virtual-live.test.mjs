@@ -101,7 +101,8 @@ test('long VOD starts at the beginning inside the chosen 30 window', async () =>
     assert.equal(info.segments.length, 30, `track-${track} window is 30`);
     assert.equal(info.sequence, 0);
     assert.equal(info.ended, false, 'no ENDLIST: it behaves live');
-    assert.match(info.start, /TIME-OFFSET=-2\.500/);
+    // Two segments of lead now, as on the live path (2 x 2.0s segments).
+    assert.match(info.start, /TIME-OFFSET=-4\.000/);
   }
   // First window is the asset beginning, not its tail.
   const video = storage.objects.get('hls-test/vod/track-4.m3u8');

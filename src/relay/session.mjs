@@ -25,7 +25,14 @@ import { sameAudio } from '../hls/audio-signature.mjs';
 export function startOffsetSeconds(refDuration, windowDuration) {
   if (!Number.isFinite(refDuration) || refDuration <= 0) return null;
   const margin = Math.max(0.5, refDuration / 6);
-  let offset = refDuration + margin;
+  // Two segments of lead instead of one. One segment left the player a
+  // single segment of buffer against the origin's own jitter (measured
+  // 2026-12-23: five buffer errors in 30 minutes, three of them stalls,
+  // each one the player catching the live edge and starving on the next
+  // publish). The latency target therefore moves from ~5s to ~8s behind
+  // the source edge on purpose; that trade is the whole point of this
+  // change, and the source itself starts 12s back on the same segments.
+  let offset = refDuration * 2;
   if (Number.isFinite(windowDuration) && windowDuration > 0) {
     // Never point before the published window start.
     offset = Math.min(offset, Math.max(refDuration / 2, windowDuration - 0.01));
