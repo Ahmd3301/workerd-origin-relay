@@ -271,7 +271,7 @@ function sanitizeMedia(media) {
 // imply nearly the same factor -- so rounded-to-seconds names or a
 // genuine gap are never "corrected" into a wrong timeline. Dividing
 // preserves the sub-segment audio/video phase.
-function calibrateTimes(media, times) {
+function calibrateTimes(media, times, cache = null) {
   if (!times) return times;
   const ratios = [];
   for (let i = 1; i < media.segments.length; i++) {
@@ -282,10 +282,21 @@ function calibrateTimes(media, times) {
     const spacing = times[i] - times[i - 1];
     if (spacing > 0 && a.duration > 0) ratios.push(spacing / a.duration);
   }
-  if (ratios.length < 2) return times;
+  // A window that collapsed to one or two segments (an origin stall, or a
+  // track that just came back) yields no usable pair, so the names stay in
+  // their raw clock units. Mixed with a timeline built in seconds that is
+  // what generated PROGRAM-DATE-TIME 1884-09-03 and jumped MEDIA-SEQUENCE by
+  // 13 for 7 new segments. Reuse the factor this track already measured.
+  if (ratios.length < 2) {
+    const known = cache && Number.isFinite(cache.factor) && cache.factor > 0
+      ? cache.factor : null;
+    if (!known || Math.abs(known - 1) <= 0.02) return times;
+    return times.map(time => time === null ? null : time / known);
+  }
   const median = values => [...values].sort((x, y) => x - y)[Math.floor(values.length / 2)];
   const factor = median(ratios);
   if (!Number.isFinite(factor) || factor <= 0) return times;
+  if (cache) cache.factor = factor;
   // Already in seconds (true FILETIME, PDT, unix seconds): spacing
   // equals duration, nothing to rescale.
   if (Math.abs(factor - 1) <= 0.02) return times;
@@ -553,14 +564,15 @@ export class PlaylistSession {
     // 1-2 segments against 7 video segments and broke sync despite a
     // shared PROGRAM-DATE-TIME grid. Timed tracks align on their true
     // start times; untimed tracks are anchored at the common live edge.
-    const trackTimes = parsed.map(({ media }) => {
+    const trackTimes = parsed.map(({ track, media }) => {
+      const clock = track.publisher.timeClock || (track.publisher.timeClock = { factor: null });
       if (media.segments.every(segment => segment.startTime !== null)) {
-        return calibrateTimes(media, media.segments.map(segment => segment.startTime));
+        return calibrateTimes(media, media.segments.map(segment => segment.startTime), clock);
       }
       const known = media.segments.filter(segment => segment.startTime !== null);
       if (!known.length) return null;
       const calibrated = calibrateTimes(media,
-        media.segments.map(segment => segment.startTime));
+        media.segments.map(segment => segment.startTime), clock);
       media.segments.forEach((segment, i) => { segment.startTime = calibrated[i]; });
       const offsets = known.map(segment => segment.startTime - segment.sequence * refDuration)
         .sort((a, b) => a - b);
@@ -776,19 +788,31 @@ export class PlaylistSession {
         // through), re-anchor instead of publishing PDT minutes away
         // from real time.
         const expectedAnchor = this.now() - (commonEnd - this.timelineOrigin) * 1000;
-        if (Math.abs(expectedAnchor - this.timelineAnchorMs) >
+        // A re-anchor may only move the wall clock by a sane amount: if the
+        // origin edge is in another clock's units (a FILETIME window mixed
+        // with a seconds timeline), this expression lands centuries away.
+        if (Math.abs(expectedAnchor - this.now()) < 86400e3 &&
+            Math.abs(expectedAnchor - this.timelineAnchorMs) >
             Math.max(60000, capacity * refDuration * 1000)) {
           this.timelineAnchorMs = expectedAnchor;
         }
         this.timelineLastEnd = commonEnd;
       }
-      selections = selections.map(selected => selected.map(segment => ({
-        ...segment,
-        sequence: Math.round((segment.startTime - this.timelineOrigin) / this.timelineDuration),
-        programDateTime: saneProgramDateTime(segment.programDateTime,
-          this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000,
-          Math.max(60000, capacity * refDuration * 1000)),
-      })));
+      selections = selections.map(selected => selected.map((segment, index) => {
+        const derived = this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000;
+        // saneProgramDateTime only rejects a corrupt SOURCE date; when the
+        // origin carries no date at all this generated value is what gets
+        // published, so it needs the same sanity check.
+        const generated = Number.isFinite(derived) && Math.abs(derived - this.now()) < 86400e3
+          ? derived
+          : this.now() - (selected.length - index) * (segment.duration || 0) * 1000;
+        return {
+          ...segment,
+          sequence: Math.round((segment.startTime - this.timelineOrigin) / this.timelineDuration),
+          programDateTime: saneProgramDateTime(segment.programDateTime, generated,
+            Math.max(60000, capacity * refDuration * 1000)),
+        };
+      }));
       // Proposal numbers come from the common timeline. A missing
       // source segment leaves a proposal gap and marks a
       // discontinuity; it must NOT renumber the selection
