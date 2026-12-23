@@ -297,6 +297,26 @@ function calibrateTimes(media, times) {
   return times.map(time => time === null ? null : time / factor);
 }
 
+
+// A source PROGRAM-DATE-TIME is only trusted when it agrees with the
+// wall-clock grid this session generated for the same segment. Live
+// Aa test (2026-12-23): after a ~32s source stall every track jumped
+// +8/+9 and published PDT became 1884-09-03 for the remaining
+// ~24 minutes, while sequence identity stayed perfect. Passing that
+// date through verbatim poisons players that sync renditions by PDT
+// (one track later returned to 2026, leaving a 142-year PDT spread).
+// A date far from the generated grid is not a wall clock, whatever
+// produced it, so the generated date replaces it; a source date that
+// agrees within the tolerance is preserved exactly as before.
+function saneProgramDateTime(sourcePdt, generatedMs, toleranceMs) {
+  if (sourcePdt) {
+    const parsed = Date.parse(sourcePdt);
+    if (Number.isFinite(parsed) &&
+        Math.abs(parsed - generatedMs) <= toleranceMs) return sourcePdt;
+  }
+  return new Date(generatedMs).toISOString();
+}
+
 // A session operates on playlist text and an injected storage adapter.
 // Network transport and scheduling are deliberately supplied by its caller.
 export class PlaylistSession {
@@ -592,10 +612,11 @@ export class PlaylistSession {
       selections = selections.map(selected => selected.map(segment => ({
         ...segment,
         sequence: segment.sequence + this.sequenceOffset,
-        programDateTime: segment.programDateTime ??
-          new Date(this.timelineAnchorMs +
+        programDateTime: saneProgramDateTime(segment.programDateTime,
+          this.timelineAnchorMs +
             (segment.sequence + this.sequenceOffset - this.timelineOrigin) *
-            this.timelineDuration * 1000).toISOString(),
+            this.timelineDuration * 1000,
+          Math.max(60000, capacity * refDuration * 1000)),
       })));
     } else {
       const refTimes = trackTimes[referenceIndex];
@@ -764,8 +785,9 @@ export class PlaylistSession {
       selections = selections.map(selected => selected.map(segment => ({
         ...segment,
         sequence: Math.round((segment.startTime - this.timelineOrigin) / this.timelineDuration),
-        programDateTime: segment.programDateTime ??
-          new Date(this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000).toISOString(),
+        programDateTime: saneProgramDateTime(segment.programDateTime,
+          this.timelineAnchorMs + (segment.startTime - this.timelineOrigin) * 1000,
+          Math.max(60000, capacity * refDuration * 1000)),
       })));
       // Proposal numbers come from the common timeline. A missing
       // source segment leaves a proposal gap and marks a
