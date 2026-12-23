@@ -40,9 +40,17 @@ async function readObject(url, signal, headers, fetchImpl) {
   return { body: Buffer.concat(chunks), length: size, contentType };
 }
 
-export function createR2Session({ accountId, bucket, publicBase, capacity = 8, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null, virtualLive = null, virtualStartMs = null, streamId = null }) {
+export function createR2Session({ accountId, bucket, publicBase, capacity = null, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null, virtualLive = null, virtualStartMs = null, streamId = null }) {
   if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
-  if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
+  // A window size is only checked when the caller chooses one. Left
+  // null, the session follows the source: its own playlist length is
+  // the window the origin publishes, so a 15-segment origin gets a
+  // 15-segment window and an 8-segment origin still gets 8. A fixed 8
+  // here cut every window to 8 regardless of the source (measured
+  // 2026-12-23: a 15x4s source published as 8x4s, 60s of origin
+  // window reduced to 32s).
+  if (capacity !== null && capacity !== undefined &&
+      (!Number.isSafeInteger(capacity) || capacity < 1)) throw new Error('Invalid segment count');
   const objectClient = client ?? new S3Client({
     region: 'auto',
     endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
@@ -73,7 +81,7 @@ export function createR2Session({ accountId, bucket, publicBase, capacity = 8, r
   // alone; that is what makes the whole-prefix sweep in close() safe:
   // it can never touch another channel's objects.
   const baseKey = `hls-test/${randomUUID()}`;
-  const session = new PlaylistSession({ baseKey, capacity, storage, retentionSeconds, virtualLive, virtualStartMs });
+  const session = new PlaylistSession({ baseKey, capacity: capacity ?? undefined, storage, retentionSeconds, virtualLive, virtualStartMs });
   let started = false;
   let closing = null;
   return {

@@ -341,6 +341,10 @@ function saneProgramDateTime(sourcePdt, generatedMs, toleranceMs) {
   return new Date(generatedMs).toISOString();
 }
 
+// Bounds on a window derived from the source (see publisherFor).
+export const MIN_WINDOW_SEGMENTS = 3;
+export const MAX_WINDOW_SEGMENTS = 24;
+
 // A session operates on playlist text and an injected storage adapter.
 // Network transport and scheduling are deliberately supplied by its caller.
 export class PlaylistSession {
@@ -526,7 +530,12 @@ export class PlaylistSession {
 
   publisherFor(track, media) {
     if (!track.publisher) {
-      const capacity = this.capacity ?? Math.max(3, media.segments.length);
+      // Follow the source's own window unless the caller asked for a
+      // specific one, bounded by what the runner can sustain: 3 is the
+      // smallest window a player can sync to, and beyond 24 segments
+      // the copy rate and stored bytes grow with no viewing benefit
+      // (24 x 4s = 96s of window against a 240s retention).
+      const capacity = this.capacity ?? Math.min(MAX_WINDOW_SEGMENTS, Math.max(MIN_WINDOW_SEGMENTS, media.segments.length));
       track.publisher = new TrackPublisher({ capacity, playlistKey: track.key, storage: this.storage, now: this.now, limiter: this.copyLimiter, retentionSeconds: this.retentionSeconds });
     }
     return track.publisher;

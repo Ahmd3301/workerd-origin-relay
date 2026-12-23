@@ -93,6 +93,19 @@ export const MIN_RETENTION_SEGMENTS = 60;
 // playlist would promise time the media does not contain.
 export const SHORTFALL_TOLERANCE_SECONDS = 0.25;
 
+// Standard broadcast frame rates, slowest first. Used only to read a
+// single segment's frame count as a duration before the track has a
+// measured rate of its own.
+export const STANDARD_FRAME_RATES = [23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60];
+
+export function standardFrameRate(implied) {
+  if (!(implied > 0)) return null;
+  for (let i = STANDARD_FRAME_RATES.length - 1; i >= 0; i--) {
+    if (STANDARD_FRAME_RATES[i] <= implied * 1.02) return STANDARD_FRAME_RATES[i];
+  }
+  return STANDARD_FRAME_RATES[0];
+}
+
 export function retentionSecondsFor(duration, retentionSeconds = DEFAULT_RETENTION_SECONDS) {
   const bySegments = Number.isFinite(duration) && duration > 0
     ? MIN_RETENTION_SEGMENTS * duration : 0;
@@ -208,7 +221,22 @@ export class TrackPublisher {
   // stall on, where a discontinuity would force it to flush and re-buffer.
   mediaDurationOf(source, inspect) {
     if (!inspect || !(inspect.videoFrames > 0) || !(source.duration > 0)) return null;
-    if (!this.frameRateSamples.length) return null;
+    if (!this.frameRateSamples.length) {
+      // No history yet: the first segment of a session used to be
+      // published unchecked, so a short first segment promised time
+      // the media did not contain until a second segment supplied a
+      // rate. Derive the rate from this segment's own frames instead
+      // of waiting, so the check never delays the first publish.
+      // frames/duration on its own is circular (it reproduces the
+      // declared duration exactly), so the implied rate is snapped to
+      // the nearest standard broadcast rate at or below it. A
+      // truncated segment implies a rate below every standard rate and
+      // takes the slowest one, the most generous reading of its
+      // frames, which is still shorter than its EXTINF.
+      const rate = standardFrameRate(inspect.videoFrames / source.duration);
+      if (!(rate > 0)) return null;
+      return inspect.videoFrames / rate;
+    }
     const sorted = this.frameRateSamples.slice().sort((a, b) => a - b);
     const fps = sorted[Math.floor(sorted.length / 2)];
     if (!(fps > 0)) return null;
