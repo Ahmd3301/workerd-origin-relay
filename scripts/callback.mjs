@@ -17,8 +17,9 @@ const response = await fetch(callbackUrl, {
     status,
     url: relayUrl,
     run_id: process.env.GITHUB_RUN_ID,
+    reason: process.env.RELAY_REASON || "",
   }),
 });
 
-if (!response.ok) throw new Error("Bot callback failed");
+if (!response.ok) throw new Error(`Bot callback failed: HTTP ${response.status}`);
 console.log(`Bot callback sent: ${status}`);
