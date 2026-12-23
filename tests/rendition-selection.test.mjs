@@ -190,3 +190,41 @@ test('audios: invalid list is refused before a session starts', async () => {
     assert.equal(starts.length, 0);
   });
 });
+
+const FOUR_SAME_NAME = ['#EXTM3U',
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="alt",NAME="Alternate Audio",LANGUAGE="ara",DEFAULT=YES,URI="a1.css"',
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="alt",NAME="Alternate Audio",LANGUAGE="und",DEFAULT=NO,URI="a2.css"',
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="alt",NAME="Alternate Audio",LANGUAGE="und",DEFAULT=NO,URI="a3.css"',
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="alt",NAME="Alternate Audio",LANGUAGE="und",DEFAULT=NO,URI="a4.css"',
+  '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,AUDIO="alt"', 'v2.css'].join('\n');
+
+test('audios: identically named tracks are told apart by URI', async () => {
+  const storage = memoryStorage();
+  const session = new PlaylistSession({ baseKey: 'hls-test/rep', storage, capacity: 4,
+    audios: [{ lang: 'und', name: 'Alternate Audio', uri: 'a3.css' }] });
+  const base = 'https://src.test/live/';
+  session.discover(FOUR_SAME_NAME, base + 'master.css');
+  assert.deepEqual([...session.tracks.keys()].sort(),
+    ['https://src.test/live/a3.css', 'https://src.test/live/v2.css'],
+    'exactly one audio track is created, the one whose URI was kept');
+  await session.updateAll([[base + 'v2.css', media(4, 4)], [base + 'a1.css', media(4, 4)],
+    [base + 'a2.css', media(4, 4)], [base + 'a3.css', media(4, 4)], [base + 'a4.css', media(4, 4)]]);
+  const master = storage.files.get('hls-test/rep/master.m3u8').text;
+  const mediaLines = master.split('\n').filter(l => l.startsWith('#EXT-X-MEDIA:'));
+  assert.equal(mediaLines.length, 1, 'only one EXT-X-MEDIA entry survives');
+  assert.match(mediaLines[0], /URI="https:\/\/cdn\.test\/hls-test\/rep\/track-1\.m3u8"/);
+  assert.match(master, /AUDIO="alt"/, 'the group is still referenced by the variant');
+  const copiedTracks = new Set([...storage.copies.keys()].map(k => (k.match(/track-(\d+)\//) || [])[1]));
+  assert.equal(copiedTracks.size, 2, 'copies exist for the video track and the one kept audio track only');
+});
+
+test('audios: lang+name fallback is only reachable without a URI', () => {
+  const muxed = ['#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="alt",NAME="Alternate Audio",LANGUAGE="ara"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,AUDIO="alt"', 'v2.css'].join('\n');
+  const session = new PlaylistSession({ baseKey: 'hls-test/rep4', storage: memoryStorage(),
+    audios: [{ lang: 'ara', name: 'Alternate Audio' }] });
+  session.discover(muxed, 'https://src.test/live/master.css');
+  assert.equal(session.master.renditions.length, 1, 'a URI-less rendition is matched by lang+name');
+  assert.equal(session.tracks.size, 1, 'and it has no track of its own, since it is muxed in the variant');
+});

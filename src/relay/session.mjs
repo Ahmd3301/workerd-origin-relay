@@ -372,24 +372,58 @@ export function normalizeAudios(list) {
   const out = [];
   for (const entry of list) {
     if (!entry || typeof entry !== 'object') return undefined;
-    const lang = String(entry.lang ?? entry.LANGUAGE ?? '').trim().toLowerCase();
-    const rawName = entry.name ?? entry.NAME;
     const rawLang = entry.lang ?? entry.LANGUAGE;
+    const rawName = entry.name ?? entry.NAME;
+    const rawUri = entry.uri ?? entry.URI;
     if ((rawName !== undefined && typeof rawName !== 'string') ||
-        (rawLang !== undefined && typeof rawLang !== 'string')) return undefined;
+        (rawLang !== undefined && typeof rawLang !== 'string') ||
+        (rawUri !== undefined && typeof rawUri !== 'string')) return undefined;
+    const lang = String(rawLang ?? '').trim().toLowerCase();
     const name = String(rawName ?? '').trim();
-    if (!name && !lang) return undefined;
-    out.push({ lang, name });
+    const uri = String(rawUri ?? '').trim();
+    // A URI is the only identifier that stays unique when a source
+    // labels several tracks the same, so it is kept whenever the bot
+    // sends one; lang+name is the fallback for a track without one.
+    if (!uri && !name && !lang) return undefined;
+    out.push({ lang, name, uri });
   }
   return out;
+}
+
+// Compare a manifest URI with the URI the bot reported. The bot sees
+// the rendition's URI exactly as the manifest writes it, which may be
+// relative, so the comparison runs on path+query after resolution.
+function sameRenditionUri(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const tail = (value) => {
+    try {
+      const url = new URL(value, 'https://placeholder.invalid/');
+      return url.pathname + url.search;
+    } catch { return value; }
+  };
+  const left = tail(a);
+  const right = tail(b);
+  if (left === right) return true;
+  // The manifest's own URI is relative to the master's directory, so
+  // the probe reports something like "a3.css" where the parsed master
+  // holds "https://host/live/a3.css". A path suffix match on a segment
+  // boundary identifies the same rendition without guessing the base.
+  const shorter = left.length <= right.length ? left : right;
+  const longer = shorter === left ? right : left;
+  return shorter.startsWith('/') && longer.endsWith(shorter);
 }
 
 export function audioSelected(rendition, selection) {
   if (!selection) return true;
   const lang = String(rendition.attrs.LANGUAGE ?? '').trim().toLowerCase();
   const name = String(rendition.attrs.NAME ?? '').trim();
-  return selection.some(entry =>
-    (entry.lang ? entry.lang === lang : true) && (entry.name ? entry.name === name : true));
+  return selection.some(entry => {
+    // A URI in the selection is authoritative: it is the only field
+    // that tells four tracks named "Alternate Audio" apart.
+    if (entry.uri) return sameRenditionUri(entry.uri, rendition.uri);
+    return (entry.lang ? entry.lang === lang : true) && (entry.name ? entry.name === name : true);
+  });
 }
 
 export function variantSelected(variant, selection) {

@@ -367,7 +367,7 @@ export function createRelayServer({
     const sessionKey = JSON.stringify([target.href, capacity ?? null,
       virtualLive, virtualStartMs,
       renditions ? renditions.map(r => `${r.res}@${r.bw}`).sort().join('|') : null,
-      audios ? audios.map(a => `${a.lang}|${a.name}`).sort().join('|') : null]);
+      audios ? audios.map(a => `${a.uri || a.lang + '|' + a.name}`).sort().join(',') : null]);
     if (existing && existing.sessionKey === sessionKey && existing.state !== 'error') {
       if (name) existing.name = name;
       usage.streamSeen(id, { name: existing.name, state: hlsStatus(existing) });
