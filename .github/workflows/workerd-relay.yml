@@ -86,6 +86,8 @@ jobs:
           # killing the whole Action: bounded attempts, each with a
           # bounded reachability window. Repository variables can
           # tune both without a code change.
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+          NAMED_TUNNEL_URL: ${{ vars.NAMED_TUNNEL_URL || 'https://relay.binlab.qzz.io' }}
           TUNNEL_ATTEMPTS: ${{ vars.TUNNEL_ATTEMPTS || '5' }}
           TUNNEL_REACHABLE_SECONDS: ${{ vars.TUNNEL_REACHABLE_SECONDS || '45' }}
           # Optional HLS engine (src/): when these secrets are set the
@@ -103,6 +105,7 @@ jobs:
           test -n "$BOT_CALLBACK_SECRET" || { echo "Missing BOT_CALLBACK_SECRET secret"; exit 1; }
           echo "::add-mask::$RELAY_SHARED_KEY"
           echo "::add-mask::$BOT_CALLBACK_SECRET"
+          [ -z "$TUNNEL_TOKEN" ] || echo "::add-mask::$TUNNEL_TOKEN"
 
           WORKER_PID=""
           TUNNEL_PID=""
@@ -168,8 +171,42 @@ jobs:
           }
 
           TUNNEL_URL=""
+          # Named tunnel first: a fixed hostname on our own zone.
+          # Quick Tunnel hostnames registered but never became
+          # routable 10 attempts in a row (2026-12-23), so the
+          # ephemeral name is only a fallback when no token exists.
+          if [ -n "$TUNNEL_TOKEN" ]; then
+            ATTEMPT=1
+            while [ "$ATTEMPT" -le "$TUNNEL_ATTEMPTS" ]; do
+              echo "Named Tunnel attempt $ATTEMPT of $TUNNEL_ATTEMPTS"
+              TUNNEL_LOG="cloudflared.named.$ATTEMPT.log"
+              "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate run --token "$TUNNEL_TOKEN" > "$TUNNEL_LOG" 2>&1 &
+              TUNNEL_PID=$!
+              REACHABLE="false"
+              for _ in $(seq 1 "$REACHABLE_PROBES"); do
+                CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$NAMED_TUNNEL_URL/health" 2>/dev/null || echo 000)"
+                if [ "$CODE" = "200" ]; then REACHABLE="true"; break; fi
+                kill -0 "$TUNNEL_PID" 2>/dev/null || break
+                kill -0 "$WORKER_PID" 2>/dev/null || { echo "relay exited during tunnel startup"; exit 1; }
+                sleep "$POLL_SECONDS"
+              done
+              if [ "$REACHABLE" = "true" ]; then
+                TUNNEL_URL="$NAMED_TUNNEL_URL"
+                echo "Named Tunnel reachable on attempt $ATTEMPT"
+                break
+              fi
+              echo "named attempt $ATTEMPT: hostname never became reachable; restarting tunnel"
+              stop_tunnel
+              ATTEMPT=$((ATTEMPT + 1))
+            done
+            if [ -z "$TUNNEL_URL" ]; then
+              echo "Named Tunnel never became reachable after $TUNNEL_ATTEMPTS attempts"
+              notify_stopped
+              exit 1
+            fi
+          fi
           ATTEMPT=1
-          while [ "$ATTEMPT" -le "$TUNNEL_ATTEMPTS" ]; do
+          while [ -z "$TUNNEL_URL" ] && [ "$ATTEMPT" -le "$TUNNEL_ATTEMPTS" ]; do
             echo "Quick Tunnel attempt $ATTEMPT of $TUNNEL_ATTEMPTS"
             TUNNEL_LOG="cloudflared.$ATTEMPT.log"
             "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate --url http://127.0.0.1:8080 > "$TUNNEL_LOG" 2>&1 &
