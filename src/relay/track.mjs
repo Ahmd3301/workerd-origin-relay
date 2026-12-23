@@ -88,6 +88,11 @@ export const DEFAULT_RETENTION_SECONDS = 240;
 // 360s, 2s segments still get the full 240s = 120 segments).
 export const MIN_RETENTION_SEGMENTS = 60;
 
+// A segment may carry less media than its EXTINF declares. Below this the
+// difference is a rounding artifact at the segment tail; above it, the
+// playlist would promise time the media does not contain.
+export const SHORTFALL_TOLERANCE_SECONDS = 0.25;
+
 export function retentionSecondsFor(duration, retentionSeconds = DEFAULT_RETENTION_SECONDS) {
   const bySegments = Number.isFinite(duration) && duration > 0
     ? MIN_RETENTION_SEGMENTS * duration : 0;
@@ -189,10 +194,48 @@ export class TrackPublisher {
     return sorted[Math.floor(sorted.length / 2)];
   }
 
+  // A segment whose media is materially shorter than its declared EXTINF
+  // leaves a hole in the published timeline: the playlist promises time the
+  // media does not contain, and a player that reaches the edge of it stops
+  // there and cannot cross (measured 2026-12-23: a 360p segment carrying 60
+  // frames - 2.40s - under a 3.840s EXTINF; the player sat at 199.71s with
+  // 9.7s buffered for 25 seconds, then seeked 17s forward). The engine
+  // already measures the real frame count of every copied segment, so the
+  // disagreement is resolved here: publish the true duration. A shortfall
+  // that small is a duration error, not a discontinuity - the media still
+  // runs continuously from the previous segment, so telling the truth about
+  // its length keeps the timeline monotonic and gives a player nothing to
+  // stall on, where a discontinuity would force it to flush and re-buffer.
+  mediaDurationOf(source, inspect) {
+    if (!inspect || !(inspect.videoFrames > 0) || !(source.duration > 0)) return null;
+    if (!this.frameRateSamples.length) return null;
+    const sorted = this.frameRateSamples.slice().sort((a, b) => a - b);
+    const fps = sorted[Math.floor(sorted.length / 2)];
+    if (!(fps > 0)) return null;
+    return inspect.videoFrames / fps;
+  }
+
+  // Rewrite the declared duration of any segment whose media is materially
+  // shorter, before the window is built from these segments, so the
+  // published playlist can only ever describe time the media contains.
+  applyShortfallDurations(selected, copiedAll) {
+    selected.forEach((source, i) => {
+      const inspect = copiedAll[i]?.inspect;
+      const media = this.mediaDurationOf(source, inspect);
+      if (media === null) return;
+      if (source.duration - media > SHORTFALL_TOLERANCE_SECONDS) {
+        source.declaredDuration = source.duration;
+        source.duration = Math.round(media * 1000) / 1000;
+        source.shortfallAdjusted = true;
+      }
+    });
+  }
+
   recordInspectSamples(selected, copiedAll) {
     selected.forEach((source, i) => {
       const inspect = copiedAll[i]?.inspect;
       if (!inspect) return;
+      if (source.shortfallAdjusted) return;
       if (inspect.audioFingerprint && Number.isSafeInteger(source.sequence)) {
         this.audioFingerprints.set(source.sequence, inspect.audioFingerprint);
         while (this.audioFingerprints.size > 64) {
@@ -453,6 +496,7 @@ export class TrackPublisher {
       this.publishedDiscontinuitySequence ?? 0);
     next.start = start;
     const copiedAll = await Promise.all(selected.map(source => this.copySegment(source)));
+    this.applyShortfallDurations(selected, copiedAll);
     selected.forEach((source, i) => next.append({ ...source, ...copiedAll[i], sourceUri: source.uri }));
     const selectedKeys = new Set(next.segments.map(s => s.objectKey));
     const removed = this.window.segments.filter(s => !selectedKeys.has(s.objectKey));
