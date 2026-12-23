@@ -40,7 +40,7 @@ async function readObject(url, signal, headers, fetchImpl) {
   return { body: Buffer.concat(chunks), length: size, contentType };
 }
 
-export function createR2Session({ accountId, bucket, publicBase, capacity = 7, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null, virtualLive = null, virtualStartMs = null, streamId = null }) {
+export function createR2Session({ accountId, bucket, publicBase, capacity = 8, retentionSeconds, signal, client, headers, fetchImpl, usage, playlistStore = null, playlistBase = null, virtualLive = null, virtualStartMs = null, streamId = null }) {
   if (!accountId || !bucket || !publicBase) throw new Error('R2 account, bucket and public domain are required');
   if (!Number.isSafeInteger(capacity) || capacity < 1) throw new Error('Invalid segment count');
   const objectClient = client ?? new S3Client({
