@@ -345,10 +345,64 @@ function saneProgramDateTime(sourcePdt, generatedMs, toleranceMs) {
 export const MIN_WINDOW_SEGMENTS = 3;
 export const MAX_WINDOW_SEGMENTS = 24;
 
+// A rendition selection names variants by the source's own identity:
+// its RESOLUTION and BANDWIDTH as the probe reported them. Indexes are
+// deliberately not used - the origin's variant order can change between
+// the probe and the session start, and an index would then select a
+// different quality than the one chosen.
+export function normalizeRenditions(list) {
+  if (list === null || list === undefined) return null;
+  if (!Array.isArray(list) || !list.length || list.length > 32) return undefined;
+  const out = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') return undefined;
+    const res = String(entry.res ?? entry.RESOLUTION ?? '').trim().toLowerCase();
+    const bw = Math.round(Number(entry.bw ?? entry.BANDWIDTH));
+    if (!/^\d{2,5}x\d{2,5}$/.test(res) || !Number.isFinite(bw) || bw <= 0) return undefined;
+    out.push({ res, bw });
+  }
+  return out;
+}
+
+// An audio selection names renditions by the probe's own LANGUAGE and
+// NAME, the two attributes a viewer sees in a player's audio menu.
+export function normalizeAudios(list) {
+  if (list === null || list === undefined) return null;
+  if (!Array.isArray(list) || !list.length || list.length > 32) return undefined;
+  const out = [];
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') return undefined;
+    const lang = String(entry.lang ?? entry.LANGUAGE ?? '').trim().toLowerCase();
+    const rawName = entry.name ?? entry.NAME;
+    const rawLang = entry.lang ?? entry.LANGUAGE;
+    if ((rawName !== undefined && typeof rawName !== 'string') ||
+        (rawLang !== undefined && typeof rawLang !== 'string')) return undefined;
+    const name = String(rawName ?? '').trim();
+    if (!name && !lang) return undefined;
+    out.push({ lang, name });
+  }
+  return out;
+}
+
+export function audioSelected(rendition, selection) {
+  if (!selection) return true;
+  const lang = String(rendition.attrs.LANGUAGE ?? '').trim().toLowerCase();
+  const name = String(rendition.attrs.NAME ?? '').trim();
+  return selection.some(entry =>
+    (entry.lang ? entry.lang === lang : true) && (entry.name ? entry.name === name : true));
+}
+
+export function variantSelected(variant, selection) {
+  if (!selection) return true;
+  const res = String(variant.attrs.RESOLUTION ?? '').trim().toLowerCase();
+  const bw = Math.round(Number(variant.attrs.BANDWIDTH));
+  return selection.some(entry => entry.res === res && Number.isFinite(bw) && entry.bw === bw);
+}
+
 // A session operates on playlist text and an injected storage adapter.
 // Network transport and scheduling are deliberately supplied by its caller.
 export class PlaylistSession {
-  constructor({ baseKey, storage, capacity, now = Date.now,
+  constructor({ baseKey, storage, capacity, renditions = null, audios = null, now = Date.now,
     retentionSeconds, collectIntervalMs = 30000, startOffsetSeconds = null,
     copyDeadlineMs = null, prefetchSegments = 1,
     subtitleDecisionMs = 8000, virtualLive = null, virtualStartMs = null }) {
@@ -358,6 +412,16 @@ export class PlaylistSession {
     this.baseKey = baseKey;
     this.storage = storage;
     this.capacity = capacity;
+    // Selected renditions ({res, bw} entries), or null for all of them.
+    // Applied in discover(), before any track exists: a deselected
+    // rendition is never polled, never copied to R2 and never declared
+    // in the master, so deselecting one saves the write, not just the
+    // line in the playlist.
+    this.renditions = normalizeRenditions(renditions) ?? null;
+    // Selected audio renditions ({lang, name} entries), or null for all.
+    // Applied in discover() with the video selection: a deselected audio
+    // rendition never becomes a track, so it is never copied to R2.
+    this.audios = normalizeAudios(audios) ?? null;
     this.now = now;
     this.subtitleDecisionMs = subtitleDecisionMs;
     this.tracks = new Map();
@@ -491,9 +555,55 @@ export class PlaylistSession {
       .map(entry => entry.end);
   }
 
+  // Reduce a parsed master to the selected variants, and to the audio
+  // groups those variants actually reference. No selection means the
+  // master is returned untouched, so the all-selected path stays
+  // exactly what it was.
+  selectRenditions(master) {
+    const selection = this.renditions;
+    if (!selection && !this.audios) return master;
+    const variants = selection
+      ? master.variants.filter(variant => variantSelected(variant, selection))
+      : master.variants;
+    if (!variants.length) {
+      const error = new Error('No variant matches the selected renditions');
+      error.code = 'rendition_selection_unmatched';
+      throw error;
+    }
+    const kept = new Set(variants);
+    const keptGroups = new Set(variants.map(v => v.attrs.AUDIO).filter(Boolean));
+    const droppedGroups = new Set(master.variants.filter(v => !kept.has(v))
+      .map(v => v.attrs.AUDIO).filter(Boolean));
+    const audioSelection = this.audios;
+    const audio = master.renditions.filter(rendition => {
+      if (rendition.attrs.TYPE !== 'AUDIO') return true;
+      const group = rendition.attrs['GROUP-ID'];
+      // Two rules, applied in this order. The group rule drops the audio
+      // of a deselected variant; the selection rule then drops any
+      // rendition Ahmed deselected even when its group survives. An
+      // explicit deselection always wins over the group rule.
+      if (!keptGroups.has(group) && droppedGroups.has(group)) return false;
+      return audioSelected(rendition, audioSelection);
+    });
+    // A variant must never advertise an audio group that has no
+    // renditions left, so a group emptied by the selection is removed
+    // from the variants that pointed at it. A muxed source declares no
+    // AUDIO attribute at all and is untouched by this.
+    const survivingGroups = new Set(audio
+      .filter(r => r.attrs.TYPE === 'AUDIO').map(r => r.attrs['GROUP-ID']));
+    const pruned = variants.map(variant => {
+      const group = variant.attrs.AUDIO;
+      if (!group || survivingGroups.has(group)) return variant;
+      const attrs = { ...variant.attrs };
+      delete attrs.AUDIO;
+      return { ...variant, attrs };
+    });
+    return { variants: pruned, renditions: audio };
+  }
+
   discover(text, url) {
     if (this.master) throw new Error('Session already discovered');
-    this.master = parseMaster(text, url);
+    this.master = this.selectRenditions(parseMaster(text, url));
     const urls = [...new Set([
       ...this.master.variants.map(v => v.uri),
       ...this.master.renditions.map(r => r.uri).filter(Boolean),
@@ -566,7 +676,11 @@ export class PlaylistSession {
     for (const [source, text] of entries) {
       if (this.disabledTracks.has(source)) continue;
       const track = this.tracks.get(source);
-      if (!track) throw new Error('Unknown track');
+      // A playlist for a track this session never created (a rendition
+      // deselected in the bot, or a caller holding a stale track list)
+      // is dropped here rather than aborting the cycle for every other
+      // rendition. discover() only ever returns the tracks it created.
+      if (!track) continue;
       const media = sanitizeMedia(parseMedia(text, source));
       if (!media.segments.length) continue;
       parsed.push({ track, media });

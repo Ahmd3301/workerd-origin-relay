@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { createUsageFromEnv } from '../src/usage.mjs';
+import { normalizeRenditions, normalizeAudios } from '../src/relay/session.mjs';
 
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
@@ -151,7 +152,7 @@ async function readJsonBody(req) {
 // Default HLS starter: the R2 session from src/runtime, fetching the
 // source with the same Origin/Referer/User-Agent the relay would use,
 // so Origin-protected playlists and segments work through the engine.
-export async function startR2HlsSession({ id = null, source, origin, userAgent, referer, capacity, virtualLive = null, virtualStartMs = null, usage, playlistStore = null, playlistBase = null, env = process.env }) {
+export async function startR2HlsSession({ id = null, source, origin, userAgent, referer, capacity, renditions = null, audios = null, virtualLive = null, virtualStartMs = null, usage, playlistStore = null, playlistBase = null, env = process.env }) {
   const { createR2Session } = await import('../src/runtime/r2-session.mjs');
   const controller = new AbortController();
   const runtime = createR2Session({
@@ -159,6 +160,8 @@ export async function startR2HlsSession({ id = null, source, origin, userAgent, 
     bucket: env.R2_BUCKET,
     publicBase: env.R2_PUBLIC_BASE,
     capacity,
+    renditions,
+    audios,
     virtualLive,
     virtualStartMs,
     signal: controller.signal,
@@ -333,6 +336,21 @@ export function createRelayServer({
     if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity < 1 || capacity > 60)) {
       return { status: 400, body: { error: 'invalid_capacity' } };
     }
+    // The bot sends the renditions Ahmed kept, by the source's own
+    // RESOLUTION and BANDWIDTH. The field is absent when everything is
+    // selected, so that request stays byte-identical to before.
+    // normalizeRenditions returns null for "everything", undefined for
+    // a list the engine cannot read (empty, oversized, malformed).
+    const renditions = normalizeRenditions(body.renditions);
+    if (renditions === undefined) {
+      return { status: 400, body: { error: 'invalid_renditions' } };
+    }
+    // Same contract for audio: the probe's LANGUAGE and NAME, absent
+    // when every track is kept.
+    const audios = normalizeAudios(body.audios);
+    if (audios === undefined) {
+      return { status: 400, body: { error: 'invalid_audios' } };
+    }
     // Virtual live (VOD-as-live): the bot sends Ahmed's window choice
     // as capacity, his virtual-live choice, and the vliveStart epoch
     // so position survives a relay restart. Absent virtualLive means
@@ -347,7 +365,9 @@ export function createRelayServer({
     // session: Ahmed editing the window in the bot must take effect
     // on the next ensure cycle, not be ignored forever.
     const sessionKey = JSON.stringify([target.href, capacity ?? null,
-      virtualLive, virtualStartMs]);
+      virtualLive, virtualStartMs,
+      renditions ? renditions.map(r => `${r.res}@${r.bw}`).sort().join('|') : null,
+      audios ? audios.map(a => `${a.lang}|${a.name}`).sort().join('|') : null]);
     if (existing && existing.sessionKey === sessionKey && existing.state !== 'error') {
       if (name) existing.name = name;
       usage.streamSeen(id, { name: existing.name, state: hlsStatus(existing) });
@@ -387,6 +407,8 @@ export function createRelayServer({
         userAgent: cleanHeaderValue(body.ua),
         referer: cleanHeaderValue(body.rf),
         capacity,
+        renditions,
+        audios,
         virtualLive,
         virtualStartMs,
         usage,
