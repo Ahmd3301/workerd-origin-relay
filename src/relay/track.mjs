@@ -46,22 +46,24 @@ export function createLimiter(limit = 8) {
 }
 
 // Segment object keys are stable for the whole session: one folder
-// (g0) forever, named by the published (monotonic) sequence plus a
-// hash of the source URI. The old scheme incremented a generation
-// folder (g2 -> g3 -> g4 -> g5 in the field) every time the selected
-// window end moved backwards, which is exactly when a stale origin
-// playlist dragged MEDIA-SEQUENCE back with it. The hash keeps the
-// collision protection the generation folder existed for -- a source
-// restart that reuses a published sequence number for different
-// content lands on a different object -- without any visible folder
-// switch, and the same source segment always maps to the same key.
+// (g0) forever, named only by a hash of the source URI. The published
+// sequence is deliberately NOT part of the object name: prefetch and
+// smoothing copy segments before their final playlist position is
+// known, and freezing a guessed sequence into the object name made
+// the same number appear with different hashes in overlapping
+// playlists (media sequence mismatch). Identity/sequence allocation
+// below is the only authority for numbers; object storage is not.
 export function segmentKeyHash(uri) {
   let hash = 0xcbf29ce484222325n;
   for (let i = 0; i < uri.length; i++) {
     hash ^= BigInt(uri.charCodeAt(i));
     hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
   }
-  return hash.toString(16).padStart(16, '0').slice(0, 10);
+  return hash.toString(16).padStart(16, '0');
+}
+
+export function segmentIdentityKey(segment) {
+  return segment?.identityKey ?? segment?.sourceUri ?? segment?.uri;
 }
 
 // Storage operations are supplied by the caller. A playlist is published only
@@ -151,6 +153,15 @@ export class TrackPublisher {
     this.targetDuration = null;
     this.maps = new Map();
     this.copied = new Map();
+    // Published-sequence identity registry for this track. A segment
+    // identity (source URI for live; loop+index occurrence for VOD)
+    // keeps one sequence for the whole session, and a sequence is
+    // never reassigned to a different identity. Reservations are made
+    // when a candidate is reconciled, before smoothing/cap trimming,
+    // so a held segment cannot lose its number to another segment.
+    this.sequenceByIdentity = new Map();
+    this.identityBySequence = new Map();
+    this.publishedIdentities = new Set();
     // Measured segment bitrates (bits/s) from copied byte counts, used
     // by the session to correct the master's BANDWIDTH/CODECS. One
     // sample per distinct segment URI, rolling (see above).
@@ -251,6 +262,132 @@ export class TrackPublisher {
     });
   }
 
+
+  hasIdentity(segment) {
+    return this.sequenceByIdentity.has(segmentIdentityKey(segment));
+  }
+
+  reserveIdentity(segment, sequence) {
+    const identity = segmentIdentityKey(segment);
+    const existing = this.sequenceByIdentity.get(identity);
+    if (existing !== undefined) return existing;
+    const owner = this.identityBySequence.get(sequence);
+    if (owner !== undefined && owner !== identity) return null;
+    this.sequenceByIdentity.set(identity, sequence);
+    this.identityBySequence.set(sequence, identity);
+    return sequence;
+  }
+
+  markPublished(selected) {
+    for (const segment of selected) {
+      if (!Number.isSafeInteger(segment.sequence)) continue;
+      const reserved = this.reserveIdentity(segment, segment.sequence);
+      if (reserved === segment.sequence) {
+        this.publishedIdentities.add(segmentIdentityKey(segment));
+      }
+    }
+  }
+
+  // Reconcile candidate proposal numbers with identities already
+  // reserved/published on this track. Proposals come from the common
+  // timeline and preserve cross-track sync for new segments, but they
+  // are never allowed to move a known segment or reuse its number:
+  // - known identities anchor the window at their fixed numbers, even
+  //   when the whole candidate shifted by one segment;
+  // - unknown segments before/between anchors are kept only when they
+  //   fit exactly into a free number, otherwise the window is shorter
+  //   temporarily instead of refilling it under a reused number;
+  // - unknown tail segments continue consecutively after the last
+  //   anchor (a source gap becomes a discontinuity, not a renumber
+  //   of already published segments);
+  // - with no anchor, a candidate overlapping published numbers is a
+  //   restart/new content and starts after the published end.
+  reconcileSelection(selected) {
+    selected = sanitizeSelection(selected);
+    if (!selected.length) return selected;
+    const known = selected.map(segment =>
+      this.sequenceByIdentity.get(segmentIdentityKey(segment)) ?? null);
+    const output = [];
+    const append = (segment, sequence) => {
+      const reserved = this.reserveIdentity(segment, sequence);
+      if (reserved === null) return false;
+      output.push({ ...segment, sequence: reserved });
+      return true;
+    };
+
+    if (!known.some(sequence => sequence !== null)) {
+      let start = Number.isSafeInteger(selected[0].sequence)
+        ? selected[0].sequence : 0;
+      let discontinuityFirst = false;
+      if (this.publishedEndSequence !== null &&
+          start <= this.publishedEndSequence) {
+        start = this.publishedEndSequence + 1;
+        discontinuityFirst = true;
+      }
+      selected.forEach((segment, i) => {
+        append(discontinuityFirst && i === 0
+          ? { ...segment, discontinuity: true } : segment, start + i);
+      });
+      return output;
+    }
+
+    for (let i = 0; i < selected.length; i++) {
+      const segment = selected[i];
+      const fixed = known[i];
+      if (fixed !== null) {
+        if (output.length && fixed !== output.at(-1).sequence + 1) {
+          // A numeric gap (or overlap) before a fixed segment cannot
+          // be represented in a playlist: positions are implicit and
+          // consecutive. Drop the preceding candidate prefix rather
+          // than implicitly renumbering the fixed segment.
+          output.length = 0;
+        }
+        append(segment, fixed);
+        continue;
+      }
+      const nextKnownIndex = known.findIndex((sequence, j) =>
+        j > i && sequence !== null);
+      if (nextKnownIndex !== -1) {
+        const desired = known[nextKnownIndex] - (nextKnownIndex - i);
+        const fits = output.length
+          ? desired === output.at(-1).sequence + 1
+          : this.publishedStartSequence === null ||
+            desired >= this.publishedStartSequence;
+        if (fits) append(segment, desired);
+        // Otherwise omit it: a shorter window is safe, reusing the
+        // number or shifting the anchor is the mismatch mechanism.
+        continue;
+      }
+      if (!output.length) continue;
+      const desired = output.at(-1).sequence + 1;
+      const owner = this.identityBySequence.get(desired);
+      if (owner !== undefined &&
+          owner !== segmentIdentityKey(segment)) {
+        if (Number.isSafeInteger(segment.sequence) &&
+            this.publishedEndSequence !== null &&
+            segment.sequence > this.publishedEndSequence) {
+          // A published segment is missing from this candidate, so
+          // the post-gap segment cannot take the next playlist
+          // position without stealing that segment's number. Start
+          // a shorter window at the post-gap segment instead.
+          output.length = 0;
+          let sequence = Math.max(segment.sequence,
+            this.publishedEndSequence + 1);
+          while (this.identityBySequence.has(sequence)) sequence++;
+          append({ ...segment, discontinuity: true }, sequence);
+          continue;
+        }
+        // The candidate regressed into already-numbered territory.
+        // Omit this and later unknown tail segments; the session
+        // holds the previous playlist instead of publishing old
+        // content under a number owned by another segment.
+        break;
+      }
+      append(segment, desired);
+    }
+    return output;
+  }
+
   async copySegment(source, { priority = 1 } = {}) {
     const cached = this.copied.get(source.uri);
     if (cached) return cached;
@@ -262,7 +399,7 @@ export class TrackPublisher {
     const task = this.limiter(async () => {
       const prefix = this.playlistKey.replace(/\.m3u8$/, '');
       const extension = new URL(source.uri).pathname.match(/\.[a-z0-9]{2,5}$/i)?.[0].toLowerCase() ?? '.bin';
-      const key = `${prefix}/g0/s${source.sequence}-${segmentKeyHash(source.uri)}${extension}`;
+      const key = `${prefix}/g0/${segmentKeyHash(source.uri)}${extension}`;
       const [result, map] = await Promise.all([
         this.storage.copy(source.uri, key),
         source.map ? this.copyMap(source.map, prefix) : null,
@@ -299,13 +436,12 @@ export class TrackPublisher {
   // previous playlist instead of freezing every rendition.
   async prepare(media, selected, { discontinuitySequence = 0, start = null, targetDuration = null } = {}) {
     // Last line of defence for the published playlist, whatever the
-    // caller selected: never publish the same segment URI twice under
-    // two sequence numbers (hls.js answers with levelParsingError and
-    // the viewer sees the same seconds twice), and never publish a
-    // sequence jump (a missing source segment) without renumbering
-    // contiguously and marking a discontinuity. PROGRAM-DATE-TIME,
-    // already attached by the session, keeps cross-track sync.
-    selected = sanitizeSelection(selected);
+    // caller selected: identity reconciliation fixes every known
+    // segment at its reserved/published number, drops candidate
+    // segments that would reuse a number, and allows a shorter
+    // window after a gap. It never renumbers a published segment to
+    // make the window look full.
+    selected = this.reconcileSelection(selected);
     // No generation increment on a backwards window any more: the
     // session holds such a cycle instead of publishing it, and the
     // object key's source hash (not a folder switch) prevents any
@@ -330,6 +466,7 @@ export class TrackPublisher {
   }
 
   commit(prepared) {
+    this.markPublished(prepared.selected);
     this.window = prepared.next;
     this.lastSource = prepared.selected.at(-1) ?? this.lastSource;
     this.targetDuration = prepared.media.targetDuration;
@@ -372,8 +509,11 @@ export class TrackPublisher {
     }
     // Never publish the same segment URI twice (see prepare()).
     incoming = incoming.filter((source, i, all) =>
-      all.findIndex(other => other.uri === source.uri) === i &&
-      this.window.segments.every(s => s.sourceUri !== source.uri));
+      all.findIndex(other => segmentIdentityKey(other) ===
+        segmentIdentityKey(source)) === i &&
+      !this.publishedIdentities.has(segmentIdentityKey(source)) &&
+      this.window.segments.every(s =>
+        segmentIdentityKey(s) !== segmentIdentityKey(source)));
     if (!incoming.length) return false;
 
     const next = new SegmentWindow(this.window.capacity);
@@ -387,12 +527,16 @@ export class TrackPublisher {
     this.recordInspectSamples(incoming, copiedIncoming);
     for (const source of incoming) {
       const { uri, map, objectKey: key } = this.copied.get(source.uri);
+      const before = next.segments.length;
       removed.push(...next.append({ ...source, sequence: undefined, uri, map, objectKey: key, sourceUri: source.uri,
         discontinuity: source.discontinuity || discontinuity }));
+      const appended = next.segments[before] ?? next.segments.at(-1);
+      if (appended) this.reserveIdentity(source, appended.sequence);
       discontinuity = false;
     }
     const body = renderMedia(next, { targetDuration: media.targetDuration, start: media.start });
     await this.storage.publish(this.playlistKey, body);
+    this.markPublished(next.segments);
     this.lastBody = body;
     this.window = next;
     this.lastSource = incoming.at(-1);
@@ -461,31 +605,30 @@ export class TrackPublisher {
   }
 }
 
-// Drop repeated source URIs and repair sequence gaps in one selected
-// window. A dropped repeat or a missing segment marks the next kept
-// segment as a discontinuity, and sequence numbers are renumbered to
-// run contiguously from the first kept segment whenever anything was
-// dropped or a jump was found.
+// Drop repeated segment identities and mark source gaps in one
+// selected window. Proposal sequence numbers are preserved here:
+// renumbering a gapped selection contiguously from its first segment
+// was the media-sequence-mismatch mechanism, because overlapping
+// segments changed numbers between playlists. TrackPublisher's
+// identity reconciliation assigns final numbers without moving any
+// segment that was already reserved or published.
 export function sanitizeSelection(selected) {
   const seen = new Set();
   const kept = [];
-  let broken = false;
   let discontinuityNext = false;
   for (const segment of selected) {
-    if (seen.has(segment.uri)) { broken = true; discontinuityNext = true; continue; }
-    seen.add(segment.uri);
+    const identity = segmentIdentityKey(segment);
+    if (seen.has(identity)) { discontinuityNext = true; continue; }
+    seen.add(identity);
     const previous = kept.at(-1);
     if (previous && Number.isSafeInteger(segment.sequence) &&
         Number.isSafeInteger(previous.sequence) &&
         segment.sequence !== previous.sequence + 1) {
-      broken = true;
       discontinuityNext = true;
     }
     kept.push(discontinuityNext && kept.length
       ? { ...segment, discontinuity: true } : segment);
     discontinuityNext = false;
   }
-  if (!broken || !kept.length) return kept;
-  const base = Number.isSafeInteger(kept[0].sequence) ? kept[0].sequence : 0;
-  return kept.map((segment, i) => ({ ...segment, sequence: base + i }));
+  return kept;
 }
