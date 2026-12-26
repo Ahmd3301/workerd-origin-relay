@@ -144,7 +144,7 @@ jobs:
           trap cleanup EXIT
           trap 'exit 130' INT TERM
 
-          node scripts/relay-server.mjs > relay.log 2>&1 &
+          HLS_DEBUG_TIMING=1 node scripts/relay-server.mjs > relay.log 2>&1 &
           WORKER_PID=$!
           for _ in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8080/health >/dev/null; then break; fi

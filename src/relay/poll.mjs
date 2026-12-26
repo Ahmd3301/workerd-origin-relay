@@ -214,6 +214,13 @@ export async function pollSession({
     } finally { clearTimeout(timer); }
   }
 
+  // Publish-timing probe (HLS_DEBUG_TIMING=1): one compact record per cycle,
+  // flushed to <baseKey>/debug.json so the stages that stall can be told
+  // apart from outside. Off by default; it must never affect the data path.
+  const debugTiming = process.env.HLS_DEBUG_TIMING === '1';
+  const debugLog = [];
+  let lastFetchMs = null;
+
   while (!signal?.aborted) {
     const cycleStart = now();
     let changed = false;
@@ -241,7 +248,9 @@ export async function pollSession({
         const fetchList = heldOnly
           ? activeTracks.filter(track => heldSet.has(track))
           : activeTracks;
+        const fetchStartedAt = now();
         const results = await Promise.allSettled(fetchList.map(fetchTrack));
+        lastFetchMs = now() - fetchStartedAt;
         if (signal?.aborted) break;
         const fetched = new Map();
         results.forEach((result, index) => {
@@ -278,7 +287,30 @@ export async function pollSession({
           throw fatal;
         }
       } else allStaleSince = null;
+      const updateStartedAt = now();
       changed = await session.updateAll(entries);
+      if (debugTiming) {
+        const info = session.lastPublishInfo ?? {};
+        debugLog.push({
+          t: cycleStart, fetchMs: lastFetchMs,
+          updateMs: now() - updateStartedAt, cycleMs: now() - cycleStart,
+          changed: Boolean(changed), partial: Boolean(info.partial),
+          heldCore: info.heldCore ?? 0, paced: Boolean(info.paced),
+          candidateEnd: info.candidateEnd ?? null,
+          publishedEnd: info.publishedEnd ?? null,
+          copyDeadlineHolds: session.stats?.copyDeadlineHolds ?? null,
+          copyFailures: session.stats?.copyFailures ?? null,
+          laggingHolds: session.stats?.laggingHolds ?? null,
+          maxPublishGapMs: session.stats?.maxPublishGapMs ?? null,
+        });
+        if (debugLog.length > 240) debugLog.splice(0, debugLog.length - 240);
+        if (debugLog.length % 6 === 0) {
+          Promise.resolve()
+            .then(() => session.storage.publish(`${session.baseKey}/debug.json`,
+              JSON.stringify({ at: now(), records: debugLog })))
+            .catch(() => {});
+        }
+      }
       // staticSource is only known after the first updateAll parses
       // the ended playlists, so cache for reuse here, not at fetch.
       if (session.staticSource && entries.length === activeTracks.length) {
