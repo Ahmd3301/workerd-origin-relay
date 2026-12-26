@@ -242,10 +242,13 @@ export async function pollSession({
         // answer can change the outcome. Only when the held set is
         // at most half the tracks, else it saves nothing.
         const heldSet = new Set(prevInfo?.heldSources ?? []);
-        heldOnly = Boolean(prevInfo?.partial && heldSet.size &&
-          heldSet.size <= Math.ceil(activeTracks.length / 2) &&
-          activeTracks.every(track => heldSet.has(track) ||
-            state.get(track).last !== null));
+        // Every track is fetched every cycle. Held-only fetching (refetch
+        // just the held renditions, reuse the others' last playlists) is
+        // what starved the edge once renditions publish on their own
+        // windows: the healthy tracks' cached playlists froze at the value
+        // they had when the first rendition was held, so nothing new could
+        // be published for any track until the held one recovered.
+        heldOnly = false;
         const fetchList = heldOnly
           ? activeTracks.filter(track => heldSet.has(track))
           : activeTracks;

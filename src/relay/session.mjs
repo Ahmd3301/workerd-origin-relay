@@ -813,13 +813,19 @@ export class PlaylistSession {
       // excluded instead of holding every rendition.
       const fresh = this.freshEnds(coreList.map(({ track, media }) =>
         ({ source: track.source, end: media.segments.at(-1).sequence })), 2.5);
-      const commonEnd = Math.min(...(fresh.length ? fresh : coreEnds));
+      this.perRenditionWindows = true;
+      const commonEnd = Math.max(...(fresh.length ? fresh : coreEnds));
       const commonStart = commonEnd - capacity + 1;
-      selections = parsed.map(({ media }) => media.segments.filter(segment =>
-        segment.sequence >= commonStart && segment.sequence <= commonEnd));
-      lagging = selections.map((selected, i) =>
-        parsed[i].track.kind !== 'subtitles' &&
-        (!selected.length || selected.at(-1).sequence < commonEnd));
+      selections = parsed.map(({ media, track }) => {
+        if (track.kind === 'subtitles') {
+          return media.segments.filter(segment =>
+            segment.sequence >= commonStart && segment.sequence <= commonEnd);
+        }
+        const end = media.segments.at(-1).sequence;
+        return media.segments.filter(segment =>
+          segment.sequence >= end - capacity + 1 && segment.sequence <= end);
+      });
+      lagging = selections.map(selected => !selected.length);
       if (this.timelineOrigin === null) {
         this.timelineOrigin = commonStart;
         this.timelineDuration = refDuration;
@@ -1222,7 +1228,8 @@ export class PlaylistSession {
     const paceActive = this.paceState.nextReleaseAt !== null;
     const sinceAdvanceMs = this.lastAdvanceAt === null
       ? Infinity : this.now() - this.lastAdvanceAt;
-    if (!this.vodMode && this.publishedEndSequence !== null &&
+    if (!this.vodMode && !this.perRenditionWindows &&
+        this.publishedEndSequence !== null &&
         candidateEnd > this.publishedEndSequence &&
         // A jump replacing the whole window (engine paused, source
         // restarted far ahead) cannot be smoothed: the old window
@@ -1260,9 +1267,8 @@ export class PlaylistSession {
       if (publishedEnd !== null && endSequenceOf(selected) < publishedEnd) {
         return false; // would regress this track: hold previous playlist
       }
-      if (track.kind !== 'subtitles' && track.ready &&
-          (lagging[i] || endSequenceOf(selected) < targetEnd)) {
-        return false; // lagging/slow track holds; the rest publish
+      if (track.kind !== 'subtitles' && track.ready && lagging[i]) {
+        return false;
       }
       return true;
     });
