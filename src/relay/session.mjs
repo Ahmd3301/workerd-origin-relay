@@ -795,6 +795,25 @@ export class PlaylistSession {
       referenceIndex = trackTimes.findIndex(times => times !== null);
     }
     let selections;
+    // A source that re-numbered its media sequences (measured live
+    // 2026-12-26 21:26: +71,000 in one step, the same segment URIs
+    // served again) is a restart epoch, not a gap. Detected on the raw
+    // numbers, because everything downstream works on renumbered ones.
+    let sourceRestarted = false;
+    this.lastRawEnds ??= new Map();
+    for (const { track, media } of parsed) {
+      const rawEnd = media.segments.at(-1)?.sequence;
+      const prev = this.lastRawEnds.get(track.source);
+      if (Number.isSafeInteger(rawEnd) && Number.isSafeInteger(prev) &&
+          rawEnd - prev > Math.max(1000, capacity * 100)) sourceRestarted = true;
+      if (Number.isSafeInteger(rawEnd)) this.lastRawEnds.set(track.source, rawEnd);
+    }
+    if (sourceRestarted) {
+      // The reused URIs would otherwise stay pinned to their published
+      // numbers and nothing could be published until the new numbering
+      // climbed past the published end (the 39-second freeze).
+      for (const { track } of parsed) track.publisher.resetIdentities?.();
+    }
     // Tracks whose origin window ends well behind the freshest core
     // track this cycle (stale CDN playlist, slow fetch reusing the
     // last playlist, origin-side lag). They hold their previous
@@ -1110,13 +1129,14 @@ export class PlaylistSession {
     // not remap replayed content); a far reset cannot be a stale
     // edge and remaps immediately.
     if (this.publishedEndSequence !== null &&
-        candidateEnd < this.publishedEndSequence) {
+        (candidateEnd < this.publishedEndSequence || sourceRestarted)) {
       const overlaps = coreIndices.some(i =>
         selections[i].some(segment =>
           parsed[i].track.publisher.hasIdentity(segment)));
-      if (!overlaps && Number.isFinite(candidateEnd)) {
+      if ((!overlaps || sourceRestarted) && Number.isFinite(candidateEnd)) {
         this.pendingRestartCycles++;
-        const farReset = candidateEnd <= this.publishedEndSequence - capacity;
+        const farReset = sourceRestarted ||
+          candidateEnd <= this.publishedEndSequence - capacity;
         if (farReset || this.pendingRestartCycles >= 2) {
           const candidateStart = Math.min(...coreIndices
             .map(i => selections[i][0]?.sequence ?? Infinity));
@@ -1150,6 +1170,19 @@ export class PlaylistSession {
             this.sequenceOffset += delta;
           }
           candidateEnd += delta;
+          // Re-anchored, then drained at the guard's normal pace: the
+          // first new segment lands on this cycle and the window fills
+          // one segment per cycle. Publishing the whole remapped window
+          // at once would hand every player a +15 MEDIA-SEQUENCE jump,
+          // the seek-over-a-hole failure this engine spent the day
+          // removing.
+          selections = selections.map(selected =>
+            selected.filter(segment =>
+              segment.sequence <= this.publishedEndSequence + 1));
+          this.restartDrainUntil = this.now() +
+            Math.max(1, capacity) * (refDuration || 1) * 1000 + 5000;
+          candidateEnd = Math.max(...coreIndices
+            .map(i => endSequenceOf(selections[i]) ?? -Infinity));
           this.pendingRestartCycles = 0;
           this.stats.restartsRemapped++;
         } else {
@@ -1161,6 +1194,14 @@ export class PlaylistSession {
       }
     } else {
       this.pendingRestartCycles = 0;
+    }
+
+    if (this.restartDrainUntil && this.now() < this.restartDrainUntil) {
+      selections = selections.map(selected =>
+        selected.filter(segment =>
+          segment.sequence <= this.publishedEndSequence + 1));
+    } else if (this.restartDrainUntil) {
+      this.restartDrainUntil = null;
     }
 
     // Structural identity allocation, before cap/smoothing trimming:

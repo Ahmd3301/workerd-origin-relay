@@ -338,6 +338,17 @@ export class TrackPublisher {
     return this.sequenceByIdentity.has(segmentIdentityKey(segment));
   }
 
+  // A source that re-numbered (restart epoch) serves the same URIs under
+  // new numbers. Dropping the identity maps is what lets the window be
+  // re-anchored and republished instead of held until the new numbering
+  // climbs past the published end (live 2026-12-26 21:26, +71,000 in one
+  // step, 39-second freeze). Genuine intra-epoch repeats are unaffected:
+  // they are detected on the same epoch's numbering, not across epochs.
+  resetIdentities() {
+    this.publishedIdentities.clear();
+    this.sequenceByIdentity.clear();
+  }
+
   reserveIdentity(segment, sequence) {
     const identity = segmentIdentityKey(segment);
     const existing = this.sequenceByIdentity.get(identity);

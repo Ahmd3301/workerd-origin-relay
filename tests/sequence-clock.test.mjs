@@ -113,9 +113,10 @@ test('true FILETIME audio names stay unscaled and publish +1', async () => {
 
 test('sequence jump guard anchors overlapping segments to published numbers', async () => {
   // Residual scale error simulation: untimed origin whose sequence
-  // header jumps 48,000 while the segment URIs overlap the published
-  // window. The guard must keep published numbers, so the edge
-  // advances by the one new segment only.
+  // header drifts by a few numbers while the segment URIs overlap the
+  // published window. The guard must keep published numbers, so the edge
+  // advances by the one new segment only. (A jump large enough to be a
+  // re-numbering is the separate case below.)
   const { session, byName, bodies, advance } = harness('guard-overlap');
   const playlist = (firstUri, sequence) => [
     '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
@@ -123,7 +124,7 @@ test('sequence jump guard anchors overlapping segments to published numbers', as
   ].join('\n');
   const firstSequences = [];
   for (let cycle = 0; cycle < 4; cycle++) {
-    const jump = cycle === 0 ? 0 : 48000 * cycle;
+    const jump = cycle === 0 ? 0 : 3 * cycle;
     await session.updateAll([
       [byName['video.m3u8'], playlist(cycle, 100 + cycle + jump)],
       [byName['audio.m3u8'], playlist(1000 + cycle, 100 + cycle + jump)],
@@ -167,4 +168,46 @@ test('sequence jump guard caps a no-overlap jump to one window', async () => {
     });
   }
   assert.ok(session.stats.sequenceJumpsRepaired > 0);
+});
+
+
+test('a source re-numbering re-anchors and drains one segment per cycle', async () => {
+  // Live 2026-12-26 21:26: the origin's media sequence jumped +71,000 and
+  // it served the same segment URIs again. The old behaviour was a
+  // 39-second freeze: the reused URIs stayed pinned to their published
+  // numbers, the candidate end sat below the published end and nothing
+  // was published until the new numbering climbed past it. The contract
+  // now: re-anchor after the last published number with a discontinuity,
+  // publish the first new segment on the next cycle, then drain one per
+  // cycle - never a burst, never backwards.
+  const { session, byName, bodies, advance } = harness('renumber');
+  const playlist = (firstUri, sequence) => [
+    '#EXTM3U', '#EXT-X-TARGETDURATION:4', `#EXT-X-MEDIA-SEQUENCE:${sequence}`,
+    ...Array.from({ length: 15 }, (_, i) => `#EXTINF:3.84,\nseg-${firstUri + i}.ts`),
+  ].join('\n');
+  for (let cycle = 0; cycle < 3; cycle++) {
+    await session.updateAll([
+      [byName['video.m3u8'], playlist(cycle, 100 + cycle)],
+      [byName['audio.m3u8'], playlist(1000 + cycle, 100 + cycle)],
+    ]);
+    advance(3840);
+  }
+  const before = parseMedia(bodies()[0], 'https://cdn.test/');
+  const publishedEnd = before.segments.at(-1).sequence;
+  const ends = [];
+  for (let cycle = 0; cycle < 6; cycle++) {
+    await session.updateAll([
+      [byName['video.m3u8'], playlist(cycle + 3, 100 + cycle + 3 + 71000)],
+      [byName['audio.m3u8'], playlist(1000 + cycle + 3, 100 + cycle + 3 + 71000)],
+    ]);
+    advance(3840);
+    const parsed = parseMedia(bodies()[0], 'https://cdn.test/');
+    ends.push(parsed.segments.at(-1).sequence);
+  }
+  assert.equal(ends[0], publishedEnd + 1,
+    'first new segment publishes on the next cycle');
+  for (let i = 1; i < ends.length; i++) {
+    assert.equal(ends[i], ends[i - 1] + 1,
+      'drains one segment per cycle, never a burst');
+  }
 });
