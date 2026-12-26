@@ -350,6 +350,12 @@ export const MAX_WINDOW_SEGMENTS = 24;
 // deliberately not used - the origin's variant order can change between
 // the probe and the session start, and an index would then select a
 // different quality than the one chosen.
+// Variants and audio renditions carry the picture and the sound; every
+// other kind (subtitles) is a side track for window purposes.
+export function isMediaTrack(track) {
+  return track.kind === 'variant' || track.kind === 'audio';
+}
+
 export function normalizeRenditions(list) {
   if (list === null || list === undefined) return null;
   if (!Array.isArray(list) || !list.length || list.length > 32) return undefined;
@@ -679,7 +685,17 @@ export class PlaylistSession {
       // smallest window a player can sync to, and beyond 24 segments
       // the copy rate and stored bytes grow with no viewing benefit
       // (24 x 4s = 96s of window against a 240s retention).
-      const capacity = this.capacity ?? Math.min(MAX_WINDOW_SEGMENTS, Math.max(MIN_WINDOW_SEGMENTS, media.segments.length));
+      const derived = this.capacity ??
+        Math.min(MAX_WINDOW_SEGMENTS, Math.max(MIN_WINDOW_SEGMENTS, media.segments.length));
+      // A side track is clamped to what it actually carries, and never
+      // sizes the session: this origin's subtitle playlist repeats one
+      // .vtt URI fifteen times, sanitizeMedia keeps a single distinct
+      // segment, and taking the minimum across every track then cut a
+      // 15-segment video window down to the floor of 3 (measured
+      // 2026-12-26 on ch1: per-track capacity [15,15,15,15,15,3], the
+      // published window 3 segments for every rendition).
+      const capacity = isMediaTrack(track)
+        ? derived : Math.max(1, Math.min(derived, media.segments.length));
       track.publisher = new TrackPublisher({ capacity, playlistKey: track.key, storage: this.storage, now: this.now, limiter: this.copyLimiter, retentionSeconds: this.retentionSeconds });
     }
     return track.publisher;
@@ -721,7 +737,14 @@ export class PlaylistSession {
     }
     if (!parsed.length) return false;
     for (const { track, media } of parsed) this.publisherFor(track, media);
-    const capacity = Math.min(...parsed.map(({ track }) => track.publisher.window.capacity));
+    // The session window comes from the tracks that carry the picture
+    // and the sound. A side track (subtitles) is still published, but
+    // it cannot shrink what a viewer can seek back through.
+    const mediaCapacities = parsed.filter(({ track }) => isMediaTrack(track))
+      .map(({ track }) => track.publisher.window.capacity);
+    const capacity = mediaCapacities.length
+      ? Math.min(...mediaCapacities)
+      : Math.min(...parsed.map(({ track }) => track.publisher.window.capacity));
     this.applyVirtualLive(parsed, capacity);
     const durations = parsed.flatMap(({ media }) => media.segments.map(s => s.duration))
       .sort((a, b) => a - b);

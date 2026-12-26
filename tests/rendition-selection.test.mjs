@@ -228,3 +228,22 @@ test('audios: lang+name fallback is only reachable without a URI', () => {
   assert.equal(session.master.renditions.length, 1, 'a URI-less rendition is matched by lang+name');
   assert.equal(session.tracks.size, 1, 'and it has no track of its own, since it is muxed in the variant');
 });
+
+test('window: a subtitle track that repeats one URI never sizes the session', async () => {
+  const storage = memoryStorage();
+  const master = ['#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="cc",LANGUAGE="ara",DEFAULT=YES,URI="s.css"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6096000,RESOLUTION=1920x1080,SUBTITLES="subs"', 'v.css'].join('\n');
+  const session = new PlaylistSession({ baseKey: 'hls-test/win', storage, capacity: null });
+  const base = 'https://src.test/live/';
+  session.discover(master, base + 'master.css');
+  const video = ['#EXTM3U', '#EXT-X-TARGETDURATION:4', '#EXT-X-MEDIA-SEQUENCE:0',
+    ...Array.from({ length: 15 }, (_, i) => `#EXTINF:3.84,\nv${i}.ts`)].join('\n');
+  const subs = ['#EXTM3U', '#EXT-X-TARGETDURATION:4', '#EXT-X-MEDIA-SEQUENCE:0',
+    ...Array.from({ length: 15 }, () => '#EXTINF:3.84,\n0.vtt')].join('\n');
+  await session.updateAll([[base + 'v.css', video], [base + 's.css', subs]]);
+  const vp = storage.files.get('hls-test/win/track-0.m3u8').text;
+  assert.equal((vp.match(/#EXTINF/g) || []).length, 15, 'the video window follows the source, not the side track');
+  const sp = storage.files.get('hls-test/win/track-1.m3u8').text;
+  assert.ok((sp.match(/#EXTINF/g) || []).length <= 1, 'the subtitle track is clamped to what it carries');
+});
