@@ -84,12 +84,14 @@ test('sole master is complete at start and BANDWIDTH stays frozen for 3 hours', 
   const soleMaster = storage.objects.get(key);
   assert.ok(soleMaster, 'master written at the start');
   assert.equal(storage.masterPuts.get(key), 1);
-  // Every quality, both audios and the proven subtitle rendition are
-  // announced in the only master there will ever be.
-  for (const track of [0, 1, 2, 3, 4, 5]) {
+  // Every quality and both audios are announced in the only master
+  // there will ever be. Subtitles are not published at all, so there
+  // is no sixth track and no SUBTITLES reference.
+  for (const track of [0, 1, 2, 3, 4]) {
     assert.match(soleMaster, new RegExp(`track-${track}\.m3u8`), `track-${track} announced`);
   }
-  assert.match(soleMaster, /TYPE=SUBTITLES[^\n]*DEFAULT=NO/);
+  assert.doesNotMatch(soleMaster, /track-5/);
+  assert.doesNotMatch(soleMaster, /TYPE=SUBTITLES/);
   assert.match(soleMaster, /mp4a\.40\.5/, 'HE-AAC declaration preserved, not rewritten to AAC-LC');
   const bandwidths = [...soleMaster.matchAll(/(?:^|[:,])BANDWIDTH=(\d+)/gm)]
     .map(m => Number(m[1]));
@@ -113,19 +115,18 @@ test('sole master is complete at start and BANDWIDTH stays frozen for 3 hours', 
   assert.equal(storage.objects.get(key), soleMaster, 'master body never changes');
 });
 
-test('subtitle proving itself inside the decision window joins the sole master', async () => {
-  const storage = fakeStorage();
-  const nowRef = { now: 1_000_000 };
-  const session = makeSession(storage, nowRef);
-  await session.updateAll(entries(100, { subtitles: false }));
-  assert.equal(storage.objects.has('hls-test/once/master.m3u8'), false,
-    'master waits briefly instead of omitting a late subtitle forever');
-  nowRef.now += 4000;
-  await session.updateAll(entries(101));
-  const master = storage.objects.get('hls-test/once/master.m3u8');
-  assert.ok(master);
-  assert.match(master, /TYPE=SUBTITLES[^\n]*DEFAULT=NO/);
-  assert.equal(storage.masterPuts.get('hls-test/once/master.m3u8'), 1);
+test('a source without subtitles and one with them publish the same master', async () => {
+  const withSubs = fakeStorage();
+  const a = makeSession(withSubs, { now: 1_000_000 });
+  await a.updateAll(entries(100));
+  const withoutSubs = fakeStorage();
+  const b = makeSession(withoutSubs, { now: 1_000_000 });
+  await b.updateAll(entries(100, { subtitles: false }));
+  const masterA = withSubs.objects.get('hls-test/once/master.m3u8');
+  const masterB = withoutSubs.objects.get('hls-test/once/master.m3u8');
+  assert.ok(masterA && masterB, 'both publish a master on the first cycle');
+  assert.equal(masterA, masterB, 'identical master with or without subtitles in the source');
+  assert.doesNotMatch(masterA, /SUBTITLES/);
 });
 
 test('first master write retries until success, then never writes again', async () => {

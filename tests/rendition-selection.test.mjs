@@ -229,7 +229,7 @@ test('audios: lang+name fallback is only reachable without a URI', () => {
   assert.equal(session.tracks.size, 1, 'and it has no track of its own, since it is muxed in the variant');
 });
 
-test('window: a subtitle track that repeats one URI never sizes the session', async () => {
+test('window: a source whose subtitle playlist repeats one URI is sized by its video', async () => {
   const storage = memoryStorage();
   const master = ['#EXTM3U',
     '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="cc",LANGUAGE="ara",DEFAULT=YES,URI="s.css"',
@@ -244,6 +244,10 @@ test('window: a subtitle track that repeats one URI never sizes the session', as
   await session.updateAll([[base + 'v.css', video], [base + 's.css', subs]]);
   const vp = storage.files.get('hls-test/win/track-0.m3u8').text;
   assert.equal((vp.match(/#EXTINF/g) || []).length, 15, 'the video window follows the source, not the side track');
-  const sp = storage.files.get('hls-test/win/track-1.m3u8').text;
-  assert.ok((sp.match(/#EXTINF/g) || []).length <= 1, 'the subtitle track is clamped to what it carries');
+  // Subtitles are not published at all now: no playlist, no copy, and
+  // the master carries neither the group nor the SUBTITLES attribute.
+  assert.equal(storage.files.has('hls-test/win/track-1.m3u8'), false, 'no subtitle playlist');
+  const winMaster = storage.files.get('hls-test/win/master.m3u8').text;
+  assert.doesNotMatch(winMaster, /SUBTITLES/);
+  assert.ok(![...storage.copies.keys()].some(k => k.includes('.vtt')), 'no subtitle object copied');
 });

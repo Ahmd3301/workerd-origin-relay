@@ -335,7 +335,10 @@ test('untimed subtitle track does not cut audio window to sequence overlap', asy
     ]);
     const bodies = [...objects.entries()]
       .filter(([key]) => key.includes('/track-')).map(([, body]) => body);
-    assert.equal(bodies.length, 3);
+    // Subtitles are not published at all now, so only video and audio
+    // have a playlist; the subtitle playlist fed in above is ignored.
+    assert.equal(bodies.length, 2);
+    assert.ok(!bodies.some(body => body.includes('.vtt')), 'no subtitle playlist is published');
     const parsedBodies = bodies.map(body => parseMedia(body, 'https://cdn.test/'));
     for (const parsed of parsedBodies) assert.equal(parsed.segments.length, 7);
     const firsts = parsedBodies.map(parsed => parsed.segments[0]);
@@ -435,7 +438,10 @@ test('live origin 10ns name timestamps keep full window and real-time PDT', asyn
     ]);
     const bodies = [...objects.entries()]
       .filter(([key]) => key.includes('/track-')).map(([, body]) => body);
-    assert.equal(bodies.length, 3);
+    // Subtitles are not published at all now, so only video and audio
+    // have a playlist; the subtitle playlist fed in above is ignored.
+    assert.equal(bodies.length, 2);
+    assert.ok(!bodies.some(body => body.includes('.vtt')), 'no subtitle playlist is published');
     const parsedBodies = bodies.map(body => parseMedia(body, 'https://cdn.test/'));
     for (const parsed of parsedBodies) {
       assert.equal(parsed.segments.length, 7);

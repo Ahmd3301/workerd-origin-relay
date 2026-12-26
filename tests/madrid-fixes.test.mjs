@@ -158,7 +158,10 @@ test('EXT-X-START is engine-owned, unified, one segment + margin on every rendit
   session.discover(MASTER, BASE);
   await session.updateAll(cycleEntries(100));
   const starts = new Set();
-  for (let track = 0; track < 5; track++) {
+  // Four tracks: three video renditions and one audio. Subtitles are
+  // not published at all, so there is no fifth playlist.
+  assert.equal(storage.objects.get('hls-test/madrid/track-4.m3u8'), undefined);
+  for (let track = 0; track < 4; track++) {
     const body = storage.objects.get(`hls-test/madrid/track-${track}.m3u8`);
     assert.ok(body, `track-${track} published`);
     starts.add(body.match(/#EXT-X-START:TIME-OFFSET=(-?[0-9.]+)/)?.[1]);
@@ -214,7 +217,10 @@ test('EXT-X-START is engine-owned, unified, one segment + margin on every rendit
   session.discover(MASTER, BASE);
   await session.updateAll(cycleEntries(100));
   const starts = new Set();
-  for (let track = 0; track < 5; track++) {
+  // Four tracks: three video renditions and one audio. Subtitles are
+  // not published at all, so there is no fifth playlist.
+  assert.equal(storage.objects.get('hls-test/madrid/track-4.m3u8'), undefined);
+  for (let track = 0; track < 4; track++) {
     const body = storage.objects.get(`hls-test/madrid/track-${track}.m3u8`);
     assert.ok(body, `track-${track} published`);
     starts.add(body.match(/#EXT-X-START:TIME-OFFSET=(-?[0-9.]+)/)?.[1]);

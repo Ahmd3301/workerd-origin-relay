@@ -133,14 +133,17 @@ test('broken subtitle track is withheld from the master and cannot kill playback
   assert.equal(segmentUris(playlistOf(storage, 1)).length, 7);
 });
 
-test('valid subtitles are published DEFAULT=NO, never auto-selected', async () => {
+test('subtitles are never published, even when the source offers them', async () => {
   const storage = fakeStorage();
   const nowRef = { now: 1_000_000 };
   const session = makeSession(storage, nowRef);
   await session.updateAll(cycleEntries(100, { subtitleMode: 'valid' }));
   const master = storage.objects.get('hls-test/test/master.m3u8');
-  assert.match(master, /TYPE=SUBTITLES[^\n]*DEFAULT=NO/);
-  assert.match(master, /SUBTITLES="subs"/);
+  assert.ok(master, 'master published');
+  assert.doesNotMatch(master, /TYPE=SUBTITLES/);
+  assert.doesNotMatch(master, /SUBTITLES=/);
+  assert.ok(![...storage.objects.keys()].some(k => k.includes('/track-5')),
+    'no subtitle playlist or segment is written');
 });
 
 test('subtitle copy failure delays sole master only for bounded decision window', async () => {
@@ -148,15 +151,10 @@ test('subtitle copy failure delays sole master only for bounded decision window'
   const nowRef = { now: 1_000_000 };
   const session = makeSession(storage, nowRef);
   await session.updateAll(cycleEntries(100, { subtitleMode: 'valid' }));
-  assert.equal(storage.objects.has('hls-test/test/master.m3u8'), false,
-    'unproven subtitle gets its short chance to prove itself');
-  assert.equal(segmentUris(playlistOf(storage, 2)).length, 7,
-    'video/audio publish meanwhile');
-  nowRef.now += 8000;
-  await session.updateAll(cycleEntries(101, { subtitleMode: 'valid' }));
   const master = storage.objects.get('hls-test/test/master.m3u8');
-  assert.ok(master, 'master published after bounded wait despite subtitle 404s');
+  assert.ok(master, 'master published on the first cycle despite subtitle 404s');
   assert.doesNotMatch(master, /SUBTITLES/);
+  assert.equal(segmentUris(playlistOf(storage, 2)).length, 7, 'video/audio publish');
 });
 
 test('missing subtitle playlist does not hold the sole master hostage', async () => {
@@ -164,11 +162,8 @@ test('missing subtitle playlist does not hold the sole master hostage', async ()
   const nowRef = { now: 1_000_000 };
   const session = makeSession(storage, nowRef);
   await session.updateAll(cycleEntries(100, { subtitleMode: 'missing' }));
-  assert.equal(storage.objects.has('hls-test/test/master.m3u8'), false);
-  nowRef.now += 8000;
-  await session.updateAll(cycleEntries(101, { subtitleMode: 'missing' }));
   const master = storage.objects.get('hls-test/test/master.m3u8');
-  assert.ok(master, 'master published once the decision window expires');
+  assert.ok(master, 'master published immediately; no subtitle playlist is awaited');
   assert.doesNotMatch(master, /SUBTITLES/);
 });
 
@@ -224,7 +219,9 @@ test('TARGETDURATION and EXT-X-START are unified across renditions', async () =>
   await session.updateAll(cycleEntries(100, { subtitleMode: 'valid' }));
   const targets = new Set();
   const starts = new Set();
-  for (let track = 0; track < 6; track++) {
+  // Five tracks now: three video renditions and two audio. Subtitles
+  // are not published at all.
+  for (let track = 0; track < 5; track++) {
     const body = playlistOf(storage, track);
     targets.add(body.match(/#EXT-X-TARGETDURATION:(\d+)/)[1]);
     starts.add(body.match(/#EXT-X-START:TIME-OFFSET=(-?[0-9.]+)/)?.[1]);
@@ -254,17 +251,15 @@ test('retention keeps segments ~4.5 minutes, deletes in one batch, never deletes
   // The repeated subtitle object is still referenced by track-5's
   // playlist and must never be retention-deleted under it (the
   // original g0/s0.bin permanent-404 mechanism).
+  // Subtitles are never copied, so there is nothing to retain for them.
   const subtitleKeys = [...storage.objects.keys()].filter(k => k.includes('/track-5/'));
-  assert.ok(subtitleKeys.length >= 1);
+  assert.equal(subtitleKeys.length, 0, 'no subtitle object exists to retain');
   // Past 240s after leaving the window: one batched DeleteObjects
   // covers every track, no per-segment remove calls.
   nowRef.now += 180_000;
   await session.collect();
   for (const key of firstWindowKeys) {
     assert.ok(!storage.objects.has(key), `${key} deleted after retention`);
-  }
-  for (const key of subtitleKeys) {
-    assert.ok(storage.objects.has(key), `${key} referenced: never deleted`);
   }
   assert.equal(storage.calls.remove.length, 0, 'no per-segment deletes');
   assert.ok(storage.calls.removeMany.length >= 1, 'batched delete used');

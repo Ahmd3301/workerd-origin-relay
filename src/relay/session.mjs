@@ -643,7 +643,18 @@ export class PlaylistSession {
 
   discover(text, url) {
     if (this.master) throw new Error('Session already discovered');
-    this.master = this.selectRenditions(parseMaster(text, url));
+    const selected = this.selectRenditions(parseMaster(text, url));
+    // Subtitles are not published at all (Ahmed, 2026-12-26: he does
+    // not want them, for any stream). Dropping the renditions here,
+    // before any track exists, means no subtitle object is ever
+    // copied, no subtitle playlist is published, and the master
+    // declares neither the group nor a SUBTITLES attribute - rather
+    // than the old behaviour of carrying a track that was only
+    // withheld until it looked proven.
+    this.master = {
+      variants: selected.variants,
+      renditions: selected.renditions.filter(rendition => rendition.attrs.TYPE !== 'SUBTITLES'),
+    };
     const urls = [...new Set([
       ...this.master.variants.map(v => v.uri),
       ...this.master.renditions.map(r => r.uri).filter(Boolean),
