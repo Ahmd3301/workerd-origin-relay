@@ -171,7 +171,7 @@ test('sequence jump guard caps a no-overlap jump to one window', async () => {
 });
 
 
-test('a source re-numbering re-anchors and drains one segment per cycle', async () => {
+test('a source re-numbering re-anchors to the next number with a full window', async () => {
   // Live 2026-12-26 21:26: the origin's media sequence jumped +71,000 and
   // it served the same segment URIs again. The old behaviour was a
   // 39-second freeze: the reused URIs stayed pinned to their published
@@ -195,6 +195,7 @@ test('a source re-numbering re-anchors and drains one segment per cycle', async 
   const before = parseMedia(bodies()[0], 'https://cdn.test/');
   const publishedEnd = before.segments.at(-1).sequence;
   const ends = [];
+  const lengths = [];
   for (let cycle = 0; cycle < 6; cycle++) {
     await session.updateAll([
       [byName['video.m3u8'], playlist(cycle + 3, 100 + cycle + 3 + 71000)],
@@ -203,11 +204,15 @@ test('a source re-numbering re-anchors and drains one segment per cycle', async 
     advance(3840);
     const parsed = parseMedia(bodies()[0], 'https://cdn.test/');
     ends.push(parsed.segments.at(-1).sequence);
+    lengths.push(parsed.segments.length);
   }
   assert.equal(ends[0], publishedEnd + 1,
     'first new segment publishes on the next cycle');
+  assert.ok(lengths[0] >= 7,
+    `the window stays full through the re-numbering, got ${lengths[0]} segments`);
   for (let i = 1; i < ends.length; i++) {
     assert.equal(ends[i], ends[i - 1] + 1,
-      'drains one segment per cycle, never a burst');
+      'advances one number per cycle, never a burst');
+    assert.ok(lengths[i] >= 7, 'window stays full after the re-numbering');
   }
 });

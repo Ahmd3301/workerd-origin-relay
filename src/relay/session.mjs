@@ -1090,6 +1090,12 @@ export class PlaylistSession {
     if (!this.vodMode && this.publishedEndSequence !== null) {
       selections = selections.map((selected, i) => {
         if (!selected.length) return selected;
+        // A re-numbering is handled by the restart remap below, which
+        // anchors the window at its newest segment so the edge moves by
+        // exactly one number. Capping it here to publishedEnd + capacity
+        // would pre-shift the window and leave the remap anchoring an
+        // already-moved candidate.
+        if (sourceRestarted) return selected;
         const publisher = parsed[i].track.publisher;
         const hasKnown = selected.some(segment => publisher.hasIdentity(segment));
         if (hasKnown || selected.at(-1).sequence <=
@@ -1143,7 +1149,16 @@ export class PlaylistSession {
           // The whole restart window begins after the last published
           // number. Anchoring only its end there reused the previous
           // window's numbers for different segments.
-          const delta = (this.publishedEndSequence + 1) - candidateStart;
+          // A re-numbering keeps the same content under new numbers, so
+          // the window is anchored at its NEWEST segment: the published
+          // window keeps its full length, the edge moves by exactly one
+          // number, and a player joining mid-recovery never sees a
+          // one-segment window. A genuine restart (new content) is
+          // anchored at its start instead, so it cannot reuse published
+          // numbers for different segments.
+          const delta = sourceRestarted
+            ? (this.publishedEndSequence + 1) - candidateEnd
+            : (this.publishedEndSequence + 1) - candidateStart;
           const nowMs = this.now();
           selections = selections.map(selected => {
             let cursor = nowMs;
@@ -1170,19 +1185,6 @@ export class PlaylistSession {
             this.sequenceOffset += delta;
           }
           candidateEnd += delta;
-          // Re-anchored, then drained at the guard's normal pace: the
-          // first new segment lands on this cycle and the window fills
-          // one segment per cycle. Publishing the whole remapped window
-          // at once would hand every player a +15 MEDIA-SEQUENCE jump,
-          // the seek-over-a-hole failure this engine spent the day
-          // removing.
-          selections = selections.map(selected =>
-            selected.filter(segment =>
-              segment.sequence <= this.publishedEndSequence + 1));
-          this.restartDrainUntil = this.now() +
-            Math.max(1, capacity) * (refDuration || 1) * 1000 + 5000;
-          candidateEnd = Math.max(...coreIndices
-            .map(i => endSequenceOf(selections[i]) ?? -Infinity));
           this.pendingRestartCycles = 0;
           this.stats.restartsRemapped++;
         } else {
@@ -1196,21 +1198,14 @@ export class PlaylistSession {
       this.pendingRestartCycles = 0;
     }
 
-    if (this.restartDrainUntil && this.now() < this.restartDrainUntil) {
-      selections = selections.map(selected =>
-        selected.filter(segment =>
-          segment.sequence <= this.publishedEndSequence + 1));
-    } else if (this.restartDrainUntil) {
-      this.restartDrainUntil = null;
-    }
-
     // Structural identity allocation, before cap/smoothing trimming:
     // known segments keep their numbers, unknown segments that would
     // reuse a number are omitted (shorter window), and held segments
     // keep their reservation for the next cycle.
     selections = selections.map((selected, i) => {
       const reconciled =
-        parsed[i].track.publisher.reconcileSelection(selected);
+        parsed[i].track.publisher.reconcileSelection(selected,
+          { keepNumbers: sourceRestarted });
       if (reconciled.length !== selected.length ||
           reconciled.some((segment, j) =>
             segment.sequence !== selected[j]?.sequence)) {

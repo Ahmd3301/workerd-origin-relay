@@ -384,7 +384,7 @@ export class TrackPublisher {
   //   of already published segments);
   // - with no anchor, a candidate overlapping published numbers is a
   //   restart/new content and starts after the published end.
-  reconcileSelection(selected) {
+  reconcileSelection(selected, { keepNumbers = false } = {}) {
     selected = sanitizeSelection(selected);
     if (!selected.length) return selected;
     const known = selected.map(segment =>
@@ -403,8 +403,15 @@ export class TrackPublisher {
       let discontinuityFirst = false;
       if (this.publishedEndSequence !== null &&
           start <= this.publishedEndSequence) {
-        start = this.publishedEndSequence + 1;
-        discontinuityFirst = true;
+        // A source that re-numbered keeps the same content under new
+        // numbers, and the session has already re-anchored the window so
+        // its edge is exactly one past the published end. Renumbering it
+        // forward here would publish a whole window ahead at once (a
+        // +capacity MEDIA-SEQUENCE jump); keep the anchored numbers.
+        if (!keepNumbers) {
+          start = this.publishedEndSequence + 1;
+          discontinuityFirst = true;
+        }
       }
       selected.forEach((segment, i) => {
         append(discontinuityFirst && i === 0
