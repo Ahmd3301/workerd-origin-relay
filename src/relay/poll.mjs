@@ -220,6 +220,7 @@ export async function pollSession({
   const debugTiming = process.env.HLS_DEBUG_TIMING === '1';
   const debugLog = [];
   let lastFetchMs = null;
+  let lastFetchInfo = null;
 
   while (!signal?.aborted) {
     const cycleStart = now();
@@ -263,6 +264,14 @@ export async function pollSession({
           else if (heldOnly && state.get(track).last !== null)
             entries.push([track, state.get(track).last]);
         }
+        lastFetchInfo = {
+          heldOnly,
+          fetched: fetchList.length,
+          ends: fetchList.map(track => {
+            const entry = state.get(track);
+            return entry && entry.last ? playlistEndSequence(entry.last, track) : null;
+          }),
+        };
         if (!entries.length) throw results[0].reason;
       }
       // Fatal-stale escalation (Bb, 2026-12-23): when every track
@@ -302,6 +311,9 @@ export async function pollSession({
           copyFailures: session.stats?.copyFailures ?? null,
           laggingHolds: session.stats?.laggingHolds ?? null,
           maxPublishGapMs: session.stats?.maxPublishGapMs ?? null,
+          heldOnly: lastFetchInfo?.heldOnly ?? null,
+          fetched: lastFetchInfo?.fetched ?? null,
+          ends: lastFetchInfo?.ends ?? null,
         });
         if (debugLog.length > 240) debugLog.splice(0, debugLog.length - 240);
         if (debugLog.length % 6 === 0) {
