@@ -188,12 +188,20 @@ export async function startR2HlsSession({ id = null, source, origin, userAgent, 
   // a session that ends on its own (fatal error) cleans up the same
   // way instead of orphaning its prefix until someone deletes it.
   let stopping = null;
-  function stop() {
+  // A session that ends on its own because the SOURCE failed must not
+  // delete what it already published: the signed upstream URL expires
+  // (measured 2026-12-26: the origin answered 403 "invalid or expired"
+  // and the player site was unreachable), the poll loop treats it as
+  // fatal after ~45s, and sweeping the prefix turned a source outage
+  // into a black screen for every viewer. Keep the last published
+  // window on disk; the bot's next session publishes over it, and
+  // retention collects the rest. A normal stop still sweeps.
+  function stop({ sourceFailure = false } = {}) {
     if (!stopping) {
       stopping = (async () => {
         controller.abort();
         await done.catch(() => {});
-        const result = await runtime.close();
+        const result = await runtime.close(sourceFailure ? { sweep: false } : {});
         if (playlistStore && runtime.baseKey) {
           for (const key of [...playlistStore.keys()]) {
             if (key.startsWith(runtime.baseKey + '/')) playlistStore.delete(key);
@@ -208,7 +216,7 @@ export async function startR2HlsSession({ id = null, source, origin, userAgent, 
     return stopping;
   }
   done.then(() => { if (!controller.signal.aborted) void stop(); },
-    () => { void stop(); });
+    () => { void stop({ sourceFailure: true }); });
   return {
     masterUrl: runtime.masterUrl,
     get ready() { return runtime.session.masterPublished; },
